@@ -3,16 +3,16 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type Message } from '@earendil-works/pi-ai';
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type Message } from '@earendil-works/pi-ai';
 import { detectTask } from '../src/agents/detection.ts';
 import { discoverKnowledge } from '../src/agents/discover-knowledge.ts';
 import { discoverTasks } from '../src/agents/discover.ts';
 import { Repository } from '../src/repository/repository.ts';
-import { createSemgrepScanner } from '../src/scanners/semgrep.ts';
+import { createSemgrepScanner, emptyRuleScan } from '../src/scanners/semgrep.ts';
 
 const call = (name: string, params: Parameters<typeof fauxToolCall>[1]) =>
   fauxAssistantMessage([fauxToolCall(name, params)], { stopReason: 'toolUse' });
-const reply = (value: object) => fauxAssistantMessage([fauxText(JSON.stringify(value))]);
+const reply = (value: Parameters<typeof fauxToolCall>[1]) => call('submit_result', value);
 const path = 'cloudfunctions/orders/index.js';
 const read = { path, startLine: 1, endLine: 2 };
 const objective = 'Review the documented order ownership and state constraints.';
@@ -42,6 +42,46 @@ function userInput(messages: Message[]) {
   assert.ok(content);
   return JSON.parse(content);
 }
+
+test('attaches a prior read and asks only for the missing indexed target in the same plan', async (t) => {
+  const firstPath = 'src/label.ts';
+  const secondPath = 'src/count.ts';
+  const { repository, faux, models, model } = await setup(t, {
+    [firstPath]: 'export function label(name: string) {\n  return name.trim();\n}',
+    [secondPath]: 'export function count(items: string[]) {\n  return items.length;\n}',
+  });
+  const index = await repository.index;
+  const first = index.symbolsByFile.get(firstPath)?.[0];
+  const second = index.symbolsByFile.get(secondPath)?.[0];
+  assert.ok(first && second);
+  const proposal = (targetId: string) => ({ kind: 'create_task', targetId, question: 'Does this helper follow its display contract?',
+    expectedEvidence: ['Read the helper definition.'], reason: 'The indexed symbol implements display behavior.',
+    goal: { title: 'Display behavior', description: 'Check the ordinary display helper contract.' } });
+  const plan = { actions: [proposal(first.id), proposal(second.id)] };
+  faux.setResponses([
+    call('read_lines', { path: firstPath, startLine: 1, endLine: 3 }),
+    reply(plan),
+    ({ messages }) => {
+      const rejected = messages.findLast((entry) => entry.role === 'toolResult' && entry.toolName === 'submit_result');
+      assert.ok(rejected?.role === 'toolResult' && rejected.isError);
+      assert.match(JSON.stringify(rejected.content), new RegExp(second.id));
+      assert.doesNotMatch(JSON.stringify(rejected.content), new RegExp(first.id));
+      return call('read_lines', { path: firstPath, startLine: 1, endLine: 3 });
+    },
+    ({ messages }) => {
+      const blocked = messages.findLast((entry) => entry.role === 'toolResult' && entry.toolName === 'read_lines');
+      assert.ok(blocked?.role === 'toolResult' && blocked.isError);
+      return call('get_symbol_code', { symbolId: second.id });
+    },
+    reply(plan),
+  ]);
+  const result = await discoverTasks({ root: repository.root, repository, ruleScanner: async () => emptyRuleScan('disabled') }, models, model);
+  assert.deepEqual(result.discarded, []);
+  const actions = result.actions.filter((action) => action.kind === 'create_task');
+  assert.deepEqual(actions.map(({ target }) => [target?.id, target?.source.path, target?.source.startLine]),
+    [[first.id, firstPath, 1], [second.id, secondPath, 1]]);
+  assert.deepEqual(result.run.toolCalls, ['read_lines', 'get_symbol_code']);
+});
 
 test('loads only project-owned general knowledge and adds domain knowledge when indexed evidence supports it', async (t) => {
   const { repository } = await setup(t, { 'src/plain.js': 'const view = "plain";',

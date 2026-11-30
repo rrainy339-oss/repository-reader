@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type Message } from '@earendil-works/pi-ai';
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type Message } from '@earendil-works/pi-ai';
 import { detectTask } from '../src/agents/detection.ts';
 import { discoverTasks } from '../src/agents/discover.ts';
 import { readRepository } from '../src/agents/reader.ts';
@@ -13,7 +13,7 @@ import { Repository } from '../src/repository/repository.ts';
 
 const call = (name: string, params: Parameters<typeof fauxToolCall>[1]) =>
   fauxAssistantMessage([fauxToolCall(name, params)], { stopReason: 'toolUse' });
-const reply = (value: object) => fauxAssistantMessage([fauxText(JSON.stringify(value))]);
+const reply = (value: Parameters<typeof fauxToolCall>[1]) => call('submit_result', value);
 
 function toolData(messages: Message[], name: string) {
   const message = messages.findLast((item) => item.role === 'toolResult' && item.toolName === name);
@@ -45,7 +45,8 @@ test('Reader, Discover, Detection and Validator can navigate a shared indexed sn
   const entry = [...index.entries.values()].find(({ filePath }) => filePath === entryPath)!;
   const other = [...index.entries.values()].find(({ filePath }) => filePath === 'cloudfunctions/other/index.js')!;
   const symbol = index.symbolsByFile.get(implementationPath)?.[0];
-  assert.ok(entry.symbolId && symbol);
+  const { symbolId } = entry;
+  assert.ok(symbolId && symbol);
   assert.equal(await Repository.open(root, repository), repository);
 
   const faux = fauxProvider();
@@ -67,14 +68,14 @@ test('Reader, Discover, Detection and Validator can navigate a shared indexed sn
       return call('get_file_symbols', { filePath: entryPath });
     },
     ({ messages }) => {
-      assert.equal(toolData(messages, 'get_file_symbols').items[0].id, entry.symbolId);
-      return call('get_symbol_code', { symbolId: entry.symbolId! });
+      assert.equal(toolData(messages, 'get_file_symbols').items[0].id, symbolId);
+      return call('get_symbol_code', { symbolId });
     },
     call('query_entries', { analysisStatus: 'partial' }),
     ({ messages }) => {
       assert.deepEqual(toolData(messages, 'query_entries').items.map(({ id }: { id: string }) => id), [entry.id]);
       return reply({ summary: '订单与其他云函数。', records: [
-        mapRecord, { ...mapRecord, subject: '新建订单', anchor: { kind: 'symbol', id: entry.symbolId } },
+        mapRecord, { ...mapRecord, subject: '新建订单', anchor: { kind: 'symbol', id: symbolId } },
       ], unresolved: [] });
     },
   ]);

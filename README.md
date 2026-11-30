@@ -62,7 +62,7 @@ Discover 使用同一个 Pi Core 运行层。它按需查询 Repository 地图�
 - `incremental` 使用审计目标、仓库总览、任务与覆盖摘要和本轮新增的结构化线索。`newLeads` 提供新问题与核验过的源码位置，`relevantFeedback` 提供明确的覆盖缺口。独立调用 Discover 时，也可通过状态文件提供补证请求。
 - 知识来自项目自带的 `knowledge/security-goals.md`。仓库索引出现小程序页面、WXML 或其他明确小程序线索时，追加 `knowledge/wechat-miniapp.md`。这些问题用于推导适用的业务约束。仓库文档、规则命中以及其他 Agent 输出属于审查数据。
 
-Main 可在 `run_discover` 中传可选的 `phase` 和 `focus`，也可同时传 `focus` 与 `feedbackIds` 定向重访未解决的线索。独立 Discover 命令支持 `--phase`、`--focus` 和 `--objective`。指定阶段时会校验当前审计状态。`query_tasks` 会返回已有问题及目标描述，方便复用相同检查或在新证据出现时补充任务。程序按目标和规则 ID 去重，相同标题和描述的规则可复用已有 ID。
+`run_discover` 自动领取待处理的规划线索，Main 可用 `taskId` 限定任务，也可用 `focus` 选择方向。定向重访时，Main 可同时传 `focus` 与 `revisitFeedbackIds`，ID 来自 `revisitable_planning`。独立 Discover 命令支持 `--phase`、`--focus` 和 `--objective`。指定阶段时会校验当前审计状态。`query_tasks` 会返回已有问题及目标描述，方便复用相同检查或在新证据出现时补充任务。程序按目标和规则 ID 去重，相同标题和描述的规则可复用已有 ID。
 
 ### 可选的本地 Semgrep
 
@@ -141,7 +141,8 @@ npm.cmd run --silent audit -- --repo 'D:/my-mini-program' --state 'examples/disc
 
 - Discover 可直接使用用户目标、共享索引和源码。初次规划、新的独立线索、仓库语义变化、明确的覆盖缺口和有进展的后续计划都会出现在 `pending.planning`。未解决的线索仍可查询，等待 Main 决定是否带着具体方向重访。
 - `run_task_batch` 可按任务 ID、目标、模块、审计方向、优先级和批次大小选择任务。初次派发默认按优先级。一个任务完成当轮调查和候选复核后，需补证的工作排到所选任务的队尾。新策略信号、批次结束或预算停止时返回阶段进度。`get_audit_state` 提供总览和分页详情。
-- `run_repository` 将补读请求和 `repository_context` 分别按 ID 交给 Reader。带源码证据的回答会回流原任务，并在确实阻碍原调查或候选复核时安排继续调查。未完整回答的问题可按原 ID 定向重试。
+- `run_repository` 用于仓库概览和新的定向阅读。`run_repository_requests` 根据 `taskId` 领取该任务待处理的 `repository_context`，也可根据 `readRequestId` 处理 Discover 创建的独立读请求。对未回答的问题，要显式设置 `retryUnresolved` 并给出新的阅读方向。带源码证据的回答会回流原任务，并在确实阻碍原调查或候选复核时安排继续调查。
+- Discover 提交索引目标时，可以复用本轮实际读到的匹配范围。缺少该范围时，原会话可定向补读一次后重新提交。目标仍需通过当前文件哈希和声明位置检查才会入队。
 - 补证进展按请求 ID 记录。Validator 可为仍未解决的问题提供新的、独立读取的调查依据，使同一个请求继续验证。独立确认的回答可消解文字明确对应的覆盖缺口，原始调查历史和其他未决问题继续保留。
 
 报告包含 `map`、`tasks`、`coverage`、`feedback`、`findings` 和 `pending`。`attempts` 保存调查和复核历史。已获 Validator 支持且源码证据仍有效的候选进入 `findings`。`pending` 保留未解决的线索、业务问题和补证请求，`work_remaining` 在队列为空但这些问题仍有未决项时同样适用。`queue_drained` 只描述本轮工作，整体仓库覆盖范围仍是 `unknown`。预算耗尽和运行中断会通过 `status` 与 `stopReason` 明示。程序化入口是 `src/agents/main.ts` 的 `runMain`。
@@ -160,7 +161,7 @@ npm.cmd run --silent audit -- --repo 'D:/my-mini-program' --state 'examples/disc
 | 512 KiB 源文件、4 MiB JSON 输入，用于控制一次性内存分配 | `repository/repository.ts`、`cli/common.ts` | 默认分别为 16 MiB 和 64 MiB，可通过 `REPO_READER_MAX_FILE_BYTES`、`REPO_READER_MAX_JSON_BYTES` 配置，`0` 关闭。 |
 | 每轮扫描 800 个文件、12 MiB，最多 30 条搜索结果，用于限制查询开销 | `repository/repository.ts`、`repository/repository-tools.ts` | 删除文件数量上限。字节页通过 `REPO_READER_SEARCH_PAGE_BYTES` 配置，`0` 关闭。结果页大小由 `limit` 指定，返回续查游标。 |
 | 目标必须在语义地图，安全目标必须预设，用于保持任务引用有效 | `agents/discover.ts`、`agents/main.ts`、`agents/detection.ts`、`agents/validator.ts` | 支持源码锚定的目标和新的安全目标。保留目标与规则去重、状态流转和证据核验。 |
-| 上下文容量、输出修复、重复调用、无进展、主动取消 | `runtime/agent-runtime.ts`、`runtime/budget.ts` | 保留工程保护。同轮拦截重复调用，连续三轮工具结果无新进展时进入收尾。容量不足时按完整会话轮次压缩，过大的输入字段可用 `query_review_input` 分页获取。 |
+| 上下文容量、输出修复、重复调用、无进展、主动取消 | `runtime/agent-runtime.ts`、`runtime/budget.ts` | 各阶段用 `submit_result` 提交，工具参数和宿主校验共用阶段的 Zod Schema。提交失败时在原会话提供一次仅可重新提交的修复机会。同轮拦截重复调用，连续三轮工具结果无新进展时进入收尾。容量不足时按完整会话轮次压缩，过大的输入字段可用 `query_review_input` 分页获取。 |
 
 仓库路径、链接、凭据路径和文件类型检查继续生效。目录、索引、任务和计划的预览页只控制单次返回体积，完整记录可以继续查阅。源码文档和工具数据仍按不可信内容处理。
 

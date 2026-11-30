@@ -3,7 +3,7 @@ import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from '@earendil-works/pi-ai';
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai';
 import { detectTask } from '../src/agents/detection.ts';
 import { discoverTasks } from '../src/agents/discover.ts';
 import { validateCandidate, type ValidationRequest } from '../src/agents/validator.ts';
@@ -14,13 +14,13 @@ const task = { taskId: 'default-status', targetId: 'entry:createRecord', goalId:
   question: '创建后状态是否符合约定？', expectedEvidence: ['默认状态来源'] };
 const requiredRule = { id: 'draft-state', rule: '新记录默认为草稿。', source: '产品规范第 2 节', provenance: 'documented' as const };
 
-function provider(draft: object, calls: [string, Parameters<typeof fauxToolCall>[1]][] = []) {
+function provider(draft: Parameters<typeof fauxToolCall>[1], calls: [string, Parameters<typeof fauxToolCall>[1]][] = []) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
   faux.setResponses([
     ...calls.map(([name, parameters]) => fauxAssistantMessage([fauxToolCall(name, parameters)], { stopReason: 'toolUse' })),
-    fauxAssistantMessage([fauxText(JSON.stringify(draft))]),
+    fauxAssistantMessage([fauxToolCall('submit_result', draft)], { stopReason: 'toolUse' }),
   ]);
   return [models, faux.getModel(), faux] as const;
 }

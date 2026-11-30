@@ -3,7 +3,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from '@earendil-works/pi-ai';
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai';
 import { discoverTasks, discoverStateSchema, type DiscoverRequest } from '../src/agents/discover.ts';
 import { mapSchema } from '../src/repository/map.ts';
 
@@ -17,13 +17,13 @@ async function inputs() {
   return { map: mapSchema.parse(output.map), delta: mapSchema.shape.records.parse(output.delta), state };
 }
 
-function planner(actions: object[], queries: [string, Parameters<typeof fauxToolCall>[1]][]) {
+function planner(actions: Parameters<typeof fauxToolCall>[1][], queries: [string, Parameters<typeof fauxToolCall>[1]][]) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
   faux.setResponses([
     ...queries.map(([name, parameters]) => fauxAssistantMessage([fauxToolCall(name, parameters)], { stopReason: 'toolUse' })),
-    fauxAssistantMessage([fauxText(JSON.stringify({ actions }))]),
+    fauxAssistantMessage([fauxToolCall('submit_result', { actions })], { stopReason: 'toolUse' }),
   ]);
   return (request: DiscoverRequest) => discoverTasks(request, models, faux.getModel());
 }
@@ -104,7 +104,7 @@ test('Discover receives source lines only when given the matching repository roo
   };
   faux.setResponses([
     fauxAssistantMessage([fauxToolCall('read_lines', { path: 'handler.js', startLine: 1, endLine: 1 })], { stopReason: 'toolUse' }),
-    fauxAssistantMessage([fauxText('{"actions":[]}')]),
+    fauxAssistantMessage([fauxToolCall('submit_result', { actions: [] })], { stopReason: 'toolUse' }),
   ]);
   await assert.rejects(discoverTasks({ root, map: { ...map, root: `${root}-other` }, state }, models, faux.getModel()), /does not match/);
   const result = await discoverTasks({ root, map, state }, models, faux.getModel());

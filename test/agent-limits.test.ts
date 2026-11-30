@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type Message } from '@earendil-works/pi-ai';
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools, type Message } from '@earendil-works/pi-ai';
 import { z } from 'zod';
 import { readRepository } from '../src/agents/reader.ts';
 import { discoverTasks } from '../src/agents/discover.ts';
@@ -14,7 +14,7 @@ import { RunBudget, RunStopped } from '../src/runtime/budget.ts';
 
 const call = (name: string, arguments_: Parameters<typeof fauxToolCall>[1] = {}) =>
   fauxAssistantMessage([fauxToolCall(name, arguments_)], { stopReason: 'toolUse' });
-const reply = (value: object) => fauxAssistantMessage([fauxText(JSON.stringify(value))]);
+const reply = (value: Parameters<typeof fauxToolCall>[1]) => call('submit_result', value);
 
 function provider() {
   const faux = fauxProvider();
@@ -172,7 +172,60 @@ test('token and estimated cost limits block another model request after usage is
   assert.throws(() => cost.beginModelCall(), (error) => error instanceof RunStopped && error.reason === 'cost');
 });
 
-test('repeated tools with unchanged results trigger tool-free finalization', async () => {
+test('invalid submissions get field-level repair without repeating completed work', async () => {
+  const { faux, model, models } = provider();
+  const tool = {
+    name: 'check', label: 'Check', description: 'Read one observation.',
+    parameters: { type: 'object', properties: {} },
+    async execute() { return toolResult({ observation: 'Evidence already read.' }); },
+  };
+  faux.setResponses([
+    call('check'),
+    ({ messages }) => {
+      const submission = getCurrentTools(messages).find(({ name }) => name === 'submit_result');
+      assert.ok(submission);
+      assert.deepEqual(submission.parameters, z.toJSONSchema(z.object({ unresolved: z.array(z.string()) }),
+        { io: 'input', target: 'draft-07' }));
+      return reply({ unresolved: [123] });
+    },
+    ({ messages }) => {
+      assert.deepEqual(getCurrentTools(messages).map(({ name }) => name), ['submit_result']);
+      assert.ok(messages.some((message) => message.role === 'toolResult' && message.toolName === 'check' && !message.isError));
+      assert.ok(messages.some((message) => message.role === 'toolResult' && message.toolName === 'submit_result'
+        && message.isError && /unresolved\.0.*string/i.test(JSON.stringify(message.content))));
+      return reply({ unresolved: ['One known gap.'] });
+    },
+  ]);
+  const result = await runStructuredAgent({ models, model, systemPrompt: 'Summarize source state.', tools: [tool], input: {},
+    schema: z.object({ unresolved: z.array(z.string()) }), resultName: 'status',
+    maxToolCalls: 1, budget: { timeoutMs: 0, maxModelCalls: 3 } });
+  assert.deepEqual(result.draft, { unresolved: ['One known gap.'] });
+  assert.deepEqual(result.run.toolCalls, ['check']);
+  assert.equal(result.run.repairedOutput, true);
+  assert.equal(result.run.budget.modelCalls, 3);
+});
+
+test('a submission mixed with other tools is rejected before dispatch', async () => {
+  const { faux, model, models } = provider();
+  const tool = {
+    name: 'dispatch', label: 'Dispatch', description: 'Dispatch work.',
+    parameters: { type: 'object', properties: {} },
+    async execute() { assert.fail('Mixed submission dispatched additional work.'); },
+  };
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('dispatch', {}), fauxToolCall('submit_result', { summary: 'Premature.' })], { stopReason: 'toolUse' }),
+    ({ messages }) => {
+      assert.match(JSON.stringify(messages.at(-1)), /Call submit_result by itself/);
+      return reply({ summary: 'No work was dispatched.' });
+    },
+  ]);
+  const result = await runStructuredAgent({ models, model, systemPrompt: 'Summarize source state.', tools: [tool], input: {},
+    schema: z.object({ summary: z.string() }), resultName: 'status', budget: { timeoutMs: 0 } });
+  assert.deepEqual(result.draft, { summary: 'No work was dispatched.' });
+  assert.deepEqual(result.run.toolCalls, []);
+});
+
+test('repeated tools with unchanged results leave only the final submission tool', async () => {
   const { faux, model, models } = provider();
   const tool = {
     name: 'check', label: 'Check', description: 'Return a constant state.',
@@ -183,6 +236,7 @@ test('repeated tools with unchanged results trigger tool-free finalization', asy
     ...[1, 2, 3, 4].map((attempt) => call('check', { attempt })),
     ({ messages }) => {
       assert.match(JSON.stringify(messages.at(-1)), /Repeated tool calls made no progress/);
+      assert.deepEqual(getCurrentTools(messages).map(({ name }) => name), ['submit_result']);
       return reply({ summary: 'Source state unchanged.' });
     },
   ]);

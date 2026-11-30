@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type Message } from '@earendil-works/pi-ai';
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type Message } from '@earendil-works/pi-ai';
 import { createDetectionKnowledgeTools } from '../src/agents/detection-knowledge.ts';
 import { detectTask } from '../src/agents/detection.ts';
 import { validationInputSchema } from '../src/agents/validator.ts';
@@ -149,13 +149,13 @@ test('Detection reads optional app guides without treating target knowledge or g
       assert.doesNotMatch(guide.content, /MARKER_FROM_TARGET_REPOSITORY/);
       return call('read_lines', source);
     },
-    fauxAssistantMessage([fauxText(JSON.stringify({
+    call('submit_result', {
       assessment: { status: 'no_issue_observed', summary: 'The shown SQL uses driver value binding.' },
       evidence: [{ id: 'current', source, observation: 'The identifier is a bound parameter.' },
         { id: 'guide', source: { ...source, path: guidePath }, observation: 'Guide text is not source read by the agent.' }],
       checks: [{ index: 1, status: 'addressed', note: 'Observed independent parameter binding.', evidenceIds: ['current'] }],
       candidates: [], leads: [], unresolved: [],
-    }))]),
+    }),
   ]);
   const result = await detectTask({ root, task: { targetId: 'products', goalId: 'query-structure',
     question: 'Does the query bind its input as a value?', expectedEvidence: ['Actual driver call.'] } }, models, faux.getModel());

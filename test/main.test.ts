@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type Message } from '@earendil-works/pi-ai';
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type Message } from '@earendil-works/pi-ai';
 import { runMain } from '../src/agents/main.ts';
 import { emptyRuleScan } from '../src/scanners/semgrep.ts';
 
@@ -13,7 +13,7 @@ const goal = { id: 'status', title: '创建状态', description: '核对记录�
 const rule = { id: 'draft', rule: '新记录默认为草稿。', source: '产品规范', provenance: 'documented' as const };
 const call = (name: string, params = {}) =>
   fauxAssistantMessage([fauxToolCall(name, params)], { stopReason: 'toolUse' });
-const reply = (value: object) => fauxAssistantMessage([fauxText(JSON.stringify(value))]);
+const reply = (value: Parameters<typeof fauxToolCall>[1]) => call('submit_result', value);
 const read = (source = handler) => call('read_lines', source);
 const proposal = (source = handler, question = '创建时写入哪种状态？', fields = {}) => ({
   kind: 'create_task', target: { kind: 'file', source }, goalId: goal.id, question,
@@ -206,7 +206,12 @@ test('a rejected action and a false coverage claim leave the source lead unresol
     },
     ({ messages }) => {
       assert.equal(output(messages, 'run_discover').discarded, 1);
-      return call('run_discover', { focus: '复查主入口是否能覆盖服务线索', feedbackIds: [feedbackId] });
+      return call('get_audit_state', { view: 'revisitable_planning' });
+    },
+    ({ messages }) => {
+      const { items } = output(messages, 'get_audit_state');
+      assert.deepEqual(items.map(({ id }: { id: string }) => id), [feedbackId]);
+      return call('run_discover', { focus: '复查主入口是否能覆盖服务线索', revisitFeedbackIds: [items[0].id] });
     },
     ({ messages }) => {
       assert.match(input(messages).newLeads[0].reasonUnresolved, /not fully read/);
@@ -263,7 +268,7 @@ test('an unapplied supplement cannot close a previously recorded independent que
       return reply({ actions: [action()], feedbackOutcomes: [{ feedbackId, status: 'addressed', reason: '已覆盖初始化。',
         remainingQuestions: [remaining] }] });
     },
-    () => call('run_discover', { focus: '检查余下的回收问题', feedbackIds: [feedbackId] }),
+    () => call('run_discover', { focus: '检查余下的回收问题', revisitFeedbackIds: [feedbackId] }),
     () => reply({ actions: [action()], feedbackOutcomes: [{ feedbackId, status: 'addressed', reason: '已处理回收。',
       addressedQuestions: [remaining] }] }),
     ({ messages }) => {
@@ -466,7 +471,7 @@ test('a mapless Discover can request focused repository context when planning ne
   const focus = '记录服务';
   faux.setResponses([
     call('run_discover'), reply({ actions: [{ kind: 'request_repository_read', focus, question, reason: '需要业务背景。' }] }),
-    call('run_repository', { requestId: 'read-1' }),
+    call('run_repository_requests', { readRequestId: 'read-1' }),
     ({ messages }) => {
       assert.equal(input(messages).goal, question);
       assert.deepEqual(input(messages).focus, [focus]);
@@ -503,7 +508,7 @@ test('Validator routes independent leads and coverage gaps to planning, and repo
       const context = items.find(({ kind }: { kind: string }) => kind === 'repository_context');
       assert.equal(context.question, repositoryQuestion);
       contextId = context.id;
-      return call('run_repository', { focus: ['创建服务'], feedbackIds: [context.id] });
+      return call('run_repository_requests', { taskId: 'task-1', focus: ['创建服务'] });
     },
     ({ messages }) => {
       assert.equal(input(messages).goal, repositoryQuestion);
@@ -515,13 +520,17 @@ test('Validator routes independent leads and coverage gaps to planning, and repo
       description: '定义创建路径。', basis: 'observed', evidence: [handler] }], unresolved: [],
       answers: [{ requestId: contextId, status: 'answered', summary: '身份来自服务端。', evidence: [service] }] }),
     ({ messages }) => {
-      assert.equal(output(messages, 'run_repository').answers[0].status, 'unresolved');
-      return call('run_repository', { focus: ['身份来源'], feedbackIds: [contextId] });
+      assert.equal(output(messages, 'run_repository_requests').answers[0].status, 'unresolved');
+      return call('run_repository_requests', { taskId: 'task-1', focus: ['身份来源'], retryUnresolved: true });
     },
     read(service),
     () => reply({ summary: '补读服务实现。', records: [], unresolved: [],
       answers: [{ requestId: contextId, status: 'answered', summary: '服务入口从已读实现取得身份。', evidence: [service] }] }),
-    call('run_discover'),
+    call('run_repository_requests', { taskId: 'task-1' }),
+    ({ messages }) => {
+      assert.match(output(messages, 'run_repository_requests').error, /no eligible repository questions/);
+      return call('run_discover', { taskId: 'task-1' });
+    },
     ({ messages }) => {
       assert.equal(input(messages).newLeads[0].question, lead.question);
       assert.deepEqual(input(messages).relevantFeedback.map(({ kind }: { kind: string }) => kind), ['coverage_gap']);
@@ -535,6 +544,7 @@ test('Validator routes independent leads and coverage gaps to planning, and repo
   const result = await run();
   assert.equal(result.error, null);
   assert.equal(result.findings.length, 1);
+  assert.equal(result.repositoryReads.length, 2);
   assert.deepEqual(result.plans[1].planning.repositoryRecordIds, ['module:创建服务']);
   assert.equal(result.plans[1].planning.feedbackIds.length, 2);
   assert.equal(result.feedback.find(({ id }) => id === contextId)?.status, 'resolved');
@@ -555,18 +565,18 @@ test('an answered blocking Repository question returns to the original Detection
       leads: [{ kind: 'repository_context', blocking: true, question, reason: '初始化取决于服务层。', evidenceIds: ['original'] }] })),
     ({ messages }) => {
       requestId = output(messages, 'run_task_batch').state.strategySignals[0].id;
-      return call('run_repository', { feedbackIds: [requestId] });
+      return call('run_repository_requests', { taskId: 'task-1' });
     },
     read(),
     () => reply({ summary: '找到调用侧。', records: [], unresolved: [],
       answers: [{ requestId, status: 'partial', summary: '只确认了调用入口。', evidence: [handler] }] }),
     ({ messages }) => {
-      assert.equal(output(messages, 'run_repository').answers[0].status, 'unresolved');
+      assert.equal(output(messages, 'run_repository_requests').answers[0].status, 'unresolved');
       return call('run_task_batch');
     },
     ({ messages }) => {
       assert.equal(output(messages, 'run_task_batch').investigations, 0);
-      return call('run_repository', { feedbackIds: [requestId], focus: ['创建服务'] });
+      return call('run_repository_requests', { taskId: 'task-1', focus: ['创建服务'], retryUnresolved: true });
     },
     read(service),
     () => reply({ summary: '找到定义。', records: [], unresolved: [],
@@ -615,7 +625,7 @@ test('a Validator Repository answer resumes its candidate and independent supple
     ] })),
     ({ messages }) => {
       contextId = output(messages, 'run_task_batch').state.strategySignals[0].id;
-      return call('run_repository', { feedbackIds: [contextId] });
+      return call('run_repository_requests', { taskId: 'task-1' });
     },
     read(service),
     () => reply({ summary: '定位服务。', records: [], unresolved: [],

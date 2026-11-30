@@ -3,7 +3,7 @@ import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from '@earendil-works/pi-ai';
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai';
 import { detectTask, type DetectionRequest } from '../src/agents/detection.ts';
 import { discoverTasks } from '../src/agents/discover.ts';
 import { Repository } from '../src/repository/repository.ts';
@@ -16,13 +16,13 @@ async function fixture(t: TestContext, source: string) {
   return root;
 }
 
-function provider(draft: object, calls: [string, Parameters<typeof fauxToolCall>[1]][] = []) {
+function provider(draft: Parameters<typeof fauxToolCall>[1], calls: [string, Parameters<typeof fauxToolCall>[1]][] = []) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
   faux.setResponses([
     ...calls.map(([name, parameters]) => fauxAssistantMessage([fauxToolCall(name, parameters)], { stopReason: 'toolUse' })),
-    fauxAssistantMessage([fauxText(JSON.stringify(draft))]),
+    fauxAssistantMessage([fauxToolCall('submit_result', draft)], { stopReason: 'toolUse' }),
   ]);
   return [models, faux.getModel()] as const;
 }

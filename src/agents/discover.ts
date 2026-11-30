@@ -5,11 +5,11 @@ import { createQueryMapTool } from '../repository/map-tools.ts';
 import { mapSchema, repositoryRecordId, type RepositoryMap } from '../repository/map.ts';
 import { createRepositoryTools, savedSourceRangeSchema, sourceRangeSchema, verifyReadRange } from '../repository/repository-tools.ts';
 import { Repository, type SourceLines } from '../repository/repository.ts';
-import { auditGoalSchema, groundTaskTarget, nonempty as text, proposedGoalSchema, sourceTargetProposalSchema,
+import { auditGoalSchema, groundTaskTarget, nonempty as text, proposedGoalSchema, sourceTargetProposalSchema, TargetReadRequired,
   taskTargetSchema, verifyTaskTarget, type TaskTarget } from '../repository/task-target.ts';
 import { stableId } from '../repository/source-symbols.ts';
 import { optionalLimit, sessionBudget, type SessionRequest } from '../runtime/budget.ts';
-import { runStructuredAgent, toolPageBytes, toolResult } from '../runtime/agent-runtime.ts';
+import { runStructuredAgent, toolPageBytes, toolResult, type SubmissionRead } from '../runtime/agent-runtime.ts';
 import { createRuleHitTool, emptyRuleScan, scanSemgrep, type RuleScanner } from '../scanners/semgrep.ts';
 import { discoverKnowledge } from './discover-knowledge.ts';
 
@@ -109,7 +109,7 @@ Use create_task for an applicable goal at a target without existing work. Option
 Understand the feature, protected assets and sensitive operations. Identify inputs and trust boundaries, infer the smallest meaningful business constraint, then ask a source-grounded question. Use the trusted knowledge as prompts for reasoning. Pick the checks that apply to this repository and avoid expanding every entry against every goal. Treat rule hits as leads, read the actual code before using them, and continue from code and business context when scanning is unavailable or produces no hits.
 Before adding work, query_tasks for the same target and compare questions and goal descriptions. Reuse an existing check when it answers the same security question, and supplement it with actionable new evidence. Independently meaningful constraints may have separate tasks even in the same category. Preserve existing task IDs and coverage states.
 Report feedbackOutcomes by feedbackId. Use addressed for create_task or supplement_task actions carrying that ID. Use covered with taskIds whose recorded question or evidence requirements address the same issue, and explain the match. Sharing a source range is insufficient. For not_applicable, explain the limiting fact and cite freshly read source ranges in evidence. Use deferred or needs_information when scope is uncertain. List remainingQuestions, including independent parts still open. When revisiting remaining questions, cite their exact text in addressedQuestions for settled parts.
-Return one JSON object with an actions array and optional hasMore when meaningful proposals remain for a follow-up plan. Each action includes kind, reason, and optionally relatedRecordIds, feedbackIds and discoverySources. A discovery source may be a kind string or {kind,referenceId} using IDs returned by tools. Kinds are rule_hit, entry_point, security_goal, detection_lead, coverage_gap and code_exploration. create_task requires question and expectedEvidence (a list of source facts to check). For a map target use its targetId. For an indexed entry or symbol use its ID as targetId and provide source {path,startLine,endLine} from this session that covers the declaration. For an unmapped file or narrower business logic provide target {kind:"file" or "source", source:{path,startLine,endLine}} from this session. Use goalId for an existing goal or goal {title,description, optional id} for a new requirement. supplement_task requires taskId and note. request_repository_read requires a concrete question, with a focus label or a known targetId if available. Use exact IDs from the tools. An empty actions array is valid. Write in the language of the task or stated goals.`;
+Submit an actions array and include hasMore when meaningful proposals remain for a follow-up plan. Each action includes kind, reason, and optionally relatedRecordIds, feedbackIds and discoverySources. A discovery source may be a kind string or {kind,referenceId} using IDs returned by tools. Kinds are rule_hit, entry_point, security_goal, detection_lead, coverage_gap and code_exploration. create_task requires question and expectedEvidence (a list of source facts to check). For a map target use its targetId. For an indexed entry or symbol use its ID as targetId and read the declaration in this session. The host can attach the matching read when source is omitted. If submission requests a specific read, complete that read and resubmit the plan. For an unmapped file or narrower business logic provide target {kind:"file" or "source", source:{path,startLine,endLine}} from this session. Use goalId for an existing goal or goal {title,description, optional id} for a new requirement. supplement_task requires taskId and note. request_repository_read requires a concrete question, with a focus label or a known targetId if available. Use exact IDs from the tools. An empty actions array is valid. Write in the language of the task or stated goals.`;
 
 const phaseInstructions: { [Phase in DiscoveryPhase]: string } = {
   initial: 'INITIAL: Orient across the repository and choose review opportunities using entries, business logic, or local rule leads in any useful order. Include internal shared controls where the source warrants review.',
@@ -267,7 +267,25 @@ export async function discoverTasks(request: DiscoverRequest, models: Models, mo
   const systemPrompt = [basePrompt, knowledge, phaseInstructions[phase]].join('\n\n');
   const { draft, run } = await runStructuredAgent({ models, model, systemPrompt, tools, schema: planSchema,
     input: { ...common, ...phaseInput },
-    resultName: 'Discover plan', maxToolCalls: request.maxToolCalls, runBudget: budget, signal });
+    resultName: 'Discover plan', maxToolCalls: request.maxToolCalls, runBudget: budget, signal,
+    async findMissingReads({ actions }) {
+      const reads = new Map<string, SubmissionRead>();
+      if (!repository || !repositoryIndex) return [];
+      for (const action of actions) {
+        signal.throwIfAborted();
+        if (action.kind !== 'create_task' || action.target || action.source || !action.targetId || knownTarget(action.targetId)) continue;
+        const id = action.targetId;
+        if (!repositoryIndex.entries.has(id) && !repositoryIndex.symbols.has(id)) continue;
+        try {
+          await groundTaskTarget(repository, observed, { targetId: id });
+        } catch (error) {
+          if (!(error instanceof TargetReadRequired)) throw error;
+          reads.set(JSON.stringify(error.read), error.read);
+        }
+      }
+      return [...reads.values()];
+    },
+  });
 
   const accepted = new Map<string, Action & { discoverySources: DiscoverySource[] }>();
   const hits = new Map(ruleScan.hits.map((hit) => [hit.id, hit]));

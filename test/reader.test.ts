@@ -25,7 +25,7 @@ test('Pi reads an overview, then extends it with an independent focused session'
   faux.setResponses([
     fauxAssistantMessage([fauxToolCall('list_files', { directory: '.' })], { stopReason: 'toolUse' }),
     fauxAssistantMessage([fauxToolCall('read_lines', { path: 'app.json', startLine: 1, endLine: 1 })], { stopReason: 'toolUse' }),
-    fauxAssistantMessage([fauxText(JSON.stringify({ summary: 'Overview', records: [moduleRecord], unresolved: [] }))]),
+    fauxAssistantMessage([fauxToolCall('submit_result', { summary: 'Overview', records: [moduleRecord], unresolved: [] })], { stopReason: 'toolUse' }),
   ]);
   const overview = await readRepository({ root, goal: 'Overview' }, models, faux.getModel());
   assert.deepEqual(overview.run.toolCalls, ['list_files', 'read_lines']);
@@ -38,8 +38,8 @@ test('Pi reads an overview, then extends it with an independent focused session'
   faux.setResponses([
     fauxAssistantMessage([fauxToolCall('search_text', { query: 'loadOrders', scope: 'pages' })], { stopReason: 'toolUse' }),
     fauxAssistantMessage([fauxToolCall('read_lines', { path: 'pages/orders.js', startLine: 1, endLine: 3 })], { stopReason: 'toolUse' }),
-    fauxAssistantMessage([fauxText('This answer is missing the required JSON.')]),
-    fauxAssistantMessage([fauxText(JSON.stringify({ summary: 'Focused', records: [focusedRecord, moduleRecord], unresolved: [] }))]),
+    fauxAssistantMessage([fauxText('{"summary":"Plain text JSON","records":[],"unresolved":[]}')]),
+    fauxAssistantMessage([fauxToolCall('submit_result', { summary: 'Focused', records: [focusedRecord, moduleRecord], unresolved: [] })], { stopReason: 'toolUse' }),
   ]);
   const focused = await readRepository({ root, goal: 'Explain loadOrders', focus: ['Orders'], previousMap: overview.map }, models, faux.getModel());
   assert.deepEqual(focused.map.records.map((record) => record.subject), ['Orders', 'loadOrders']);
@@ -48,7 +48,9 @@ test('Pi reads an overview, then extends it with an independent focused session'
   assert.match(focused.unresolved[0], /Unverified source/);
 
   await writeFile(join(root, 'app.json'), '{"pages":[]}\n');
-  faux.setResponses([fauxAssistantMessage([fauxText('{"summary":"Review","records":[],"unresolved":[]}')])]);
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('submit_result', { summary: 'Review', records: [], unresolved: [] })], { stopReason: 'toolUse' }),
+  ]);
   const changed = await readRepository({ root, goal: 'Review', previousMap: focused.map }, models, faux.getModel());
   assert.deepEqual(changed.map.records.map((record) => record.subject), ['loadOrders']);
   assert.equal(changed.run.staleRecords, 1);
