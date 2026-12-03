@@ -85,16 +85,18 @@ test('Discover grounds all supported target kinds and accepts more proposals tha
   const { faux, model, models } = provider();
   faux.setResponses([call('read_lines', { path, startLine: 1, endLine: 2 }), reply({ actions: proposals })]);
   const result = await discoverTasks({ repository }, models, model);
-  assert.equal(result.actions.length, 34);
-  assert.equal(result.goals.length, 34);
+  assert.equal(result.actions.length, 35);
+  assert.equal(result.goals.length, 35);
   assert.deepEqual(result.actions.slice(0, 4).map((action) => action.kind === 'create_task' && action.target?.kind),
     ['entry', 'symbol', 'file', 'source']);
-  assert.ok(result.actions.every((action) => action.evidence[0].citations[0].sha256 === index.files.get(path)?.contentHash));
-  assert.deepEqual(result.discarded.map(({ index }) => index), [34, 35, 36, 37]);
+  assert.ok(result.actions.every((action) => {
+    const source = action.startingPoints[0];
+    return source.sha256 === index.files.get(source.path)?.contentHash;
+  }));
+  assert.deepEqual(result.discarded.map(({ index }) => index), [34, 36, 37]);
   assert.match(result.discarded[0].reason, /Duplicate/);
-  assert.match(result.discarded[1].reason, /not fully read/);
-  assert.match(result.discarded[2].reason, /repository-relative/);
-  assert.match(result.discarded[3].reason, /cover the indexed target/);
+  assert.match(result.discarded[1].reason, /repository-relative/);
+  assert.match(result.discarded[2].reason, /does not match the current source location/);
 });
 
 test('Main carries a new source target and goal into Detection and can validate candidate ten', async (t) => {
@@ -172,7 +174,7 @@ test('token and estimated cost limits block another model request after usage is
   assert.throws(() => cost.beginModelCall(), (error) => error instanceof RunStopped && error.reason === 'cost');
 });
 
-test('invalid submissions get field-level repair without repeating completed work', async () => {
+test('invalid submissions get field-level feedback and allow fresh source reads', async () => {
   const { faux, model, models } = provider();
   const tool = {
     name: 'check', label: 'Check', description: 'Read one observation.',
@@ -189,20 +191,21 @@ test('invalid submissions get field-level repair without repeating completed wor
       return reply({ unresolved: [123] });
     },
     ({ messages }) => {
-      assert.deepEqual(getCurrentTools(messages).map(({ name }) => name), ['submit_result']);
+      assert.deepEqual(getCurrentTools(messages).map(({ name }) => name), ['check', 'submit_result']);
       assert.ok(messages.some((message) => message.role === 'toolResult' && message.toolName === 'check' && !message.isError));
       assert.ok(messages.some((message) => message.role === 'toolResult' && message.toolName === 'submit_result'
         && message.isError && /unresolved\.0.*string/i.test(JSON.stringify(message.content))));
-      return reply({ unresolved: ['One known gap.'] });
+      return call('check');
     },
+    reply({ unresolved: ['One known gap.'] }),
   ]);
   const result = await runStructuredAgent({ models, model, systemPrompt: 'Summarize source state.', tools: [tool], input: {},
     schema: z.object({ unresolved: z.array(z.string()) }), resultName: 'status',
-    maxToolCalls: 1, budget: { timeoutMs: 0, maxModelCalls: 3 } });
+    maxToolCalls: 2, budget: { timeoutMs: 0, maxModelCalls: 4 } });
   assert.deepEqual(result.draft, { unresolved: ['One known gap.'] });
-  assert.deepEqual(result.run.toolCalls, ['check']);
+  assert.deepEqual(result.run.toolCalls, ['check', 'check']);
   assert.equal(result.run.repairedOutput, true);
-  assert.equal(result.run.budget.modelCalls, 3);
+  assert.equal(result.run.budget.modelCalls, 4);
 });
 
 test('a submission mixed with other tools is rejected before dispatch', async () => {
@@ -225,7 +228,7 @@ test('a submission mixed with other tools is rejected before dispatch', async ()
   assert.deepEqual(result.run.toolCalls, []);
 });
 
-test('repeated tools with unchanged results leave only the final submission tool', async () => {
+test('repeated observations leave tools available until submission', async () => {
   const { faux, model, models } = provider();
   const tool = {
     name: 'check', label: 'Check', description: 'Return a constant state.',
@@ -235,14 +238,14 @@ test('repeated tools with unchanged results leave only the final submission tool
   faux.setResponses([
     ...[1, 2, 3, 4].map((attempt) => call('check', { attempt })),
     ({ messages }) => {
-      assert.match(JSON.stringify(messages.at(-1)), /Repeated tool calls made no progress/);
-      assert.deepEqual(getCurrentTools(messages).map(({ name }) => name), ['submit_result']);
+      assert.match(JSON.stringify(messages.at(-1)), /unchanged/);
+      assert.deepEqual(getCurrentTools(messages).map(({ name }) => name), ['check', 'submit_result']);
       return reply({ summary: 'Source state unchanged.' });
     },
   ]);
   const result = await runStructuredAgent({ models, model, systemPrompt: 'Summarize source state.', tools: [tool], input: {},
     schema: z.object({ summary: z.string() }), resultName: 'status', budget: { timeoutMs: 0 } });
-  assert.equal(result.run.stoppedForNoProgress, true);
+  assert.deepEqual(result.run.toolCalls, ['check', 'check', 'check', 'check']);
   assert.equal(result.run.turns, 5);
 });
 
@@ -295,4 +298,12 @@ test('provider context overflow has a specific stop reason', async () => {
   await assert.rejects(runStructuredAgent({ models, model, systemPrompt: 'Read the source.', tools: [],
     input: {}, schema: z.object({ summary: z.string() }), resultName: 'status', budget: { timeoutMs: 0 } }),
   (error) => error instanceof RunStopped && error.reason === 'context');
+});
+
+
+test('an uncapped unattended run keeps a deadline while an explicit global budget can replace it', () => {
+  const unattended = new RunBudget({ budget: { timeoutMs: 0, maxModelCalls: 0, maxTokens: 0, maxCostUsd: 0 } });
+  assert.equal(unattended.limits.timeoutMs, 1_200_000);
+  const metered = new RunBudget({ budget: { timeoutMs: 0, maxModelCalls: 10 } });
+  assert.equal(metered.limits.timeoutMs, 0);
 });

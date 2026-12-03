@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { toolResult } from '../runtime/agent-runtime.ts';
 import { createIndexTools } from './index-tools.ts';
 import type { MapRecord } from './map.ts';
-import type { Repository, SourceLines } from './repository.ts';
+import { normalizePath, type Repository, type SourceLines } from './repository.ts';
 import { sourcePage } from './source-page.ts';
 
 export const sourceRangeSchema = z.object({
@@ -80,9 +80,22 @@ export function createRepositoryTools(repository: Repository, onRead?: (source: 
 }
 
 export async function verifyReadRange(repository: Repository, observed: SourceLines[], range: z.infer<typeof sourceRangeSchema>) {
-  const read = observed.findLast((item) => item.path === range.path
-    && item.startLine <= range.startLine && item.endLine >= range.endLine);
-  if (!read) return undefined;
-  const current = { ...range, sha256: read.sha256 };
-  return await repository.isCurrent(current) ? current : undefined;
+  let path: string;
+  try {
+    path = normalizePath(range.path);
+  } catch {
+    return;
+  }
+  const matching = observed.filter((read) => read.path === path && read.endLine >= range.startLine && read.startLine <= range.endLine)
+    .sort((a, b) => a.startLine - b.startLine);
+  const nextLine = new Map<string, number>();
+  for (const read of matching) {
+    const firstMissing = nextLine.get(read.sha256) ?? range.startLine;
+    if (read.startLine > firstMissing || read.endLine < firstMissing) continue;
+    if (read.endLine >= range.endLine) {
+      const source = { ...range, path, sha256: read.sha256 };
+      if (await repository.isCurrent(source)) return source;
+    }
+    nextLine.set(read.sha256, read.endLine + 1);
+  }
 }

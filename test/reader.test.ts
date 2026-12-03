@@ -72,3 +72,29 @@ test('read and search do not cross repository boundaries through paths or links'
   await assert.rejects(repo.readLines('.env.local', 1, 1));
   assert.deepEqual((await repo.searchText('other-file')).matches, []);
 });
+
+
+test('Reader preserves grounded portions of a map record and context answer', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'reader-partial-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'fact.js'), 'export const fact = 1;\nconst unread = 2;\n');
+  const present = { path: 'fact.js', startLine: 1, endLine: 1 };
+  const missing = { path: 'fact.js', startLine: 2, endLine: 2 };
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('read_lines', present)], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxToolCall('submit_result', { summary: 'Partial source map', records: [{ kind: 'relationship',
+      subject: 'Fact and unread value', basis: 'observed', description: 'The first declaration is visible.',
+      evidence: [present, missing] }], answers: [{ requestId: 'question', status: 'answered',
+      summary: 'One part is known.', evidence: [present, missing] }] })], { stopReason: 'toolUse' }),
+  ]);
+  const result = await readRepository({ root, goal: 'Read linked declarations.',
+    questions: [{ id: 'question', question: 'What do the declarations establish?' }] }, models, faux.getModel());
+  assert.equal(result.map.records[0].basis, 'inferred');
+  assert.equal(result.answers[0].status, 'partial');
+  assert.deepEqual(result.map.records[0].evidence, result.answers[0].evidence);
+  assert.equal(result.answers[0].evidence[0].endLine, 1);
+  assert.match(result.unresolved[0], /Unverified source references/);
+});

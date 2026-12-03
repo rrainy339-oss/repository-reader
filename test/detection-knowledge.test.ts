@@ -164,7 +164,8 @@ test('Detection reads optional app guides without treating target knowledge or g
   assert.equal(result.evidence.length, 1);
   assert.equal(result.evidence[0].source.path, source.path);
   assert.match(result.evidence[0].source.sha256, /^[a-f0-9]{64}$/);
-  assert.deepEqual(result.unresolved, ['Unverified or ambiguous source reference: guide.']);
-  assert.equal(result.assessment.status, 'inconclusive');
+  assert.deepEqual(result.referenceIssues, ['Unverified or ambiguous source reference: guide.']);
+  assert.deepEqual(result.unresolved, []);
+  assert.equal(result.assessment.status, 'no_issue_observed');
   assert.equal(validationInputSchema.parse(result).evidence.length, 1);
 });

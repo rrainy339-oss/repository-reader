@@ -13,8 +13,8 @@ Options:
   --context <file>            Optional businessRules and followUp notes.
   --provider <name>           openai, anthropic, minimax, or minimax-cn. Default: openai.
   --out <file>                Write the assessment to a new UTF-8 file. Default: stdout.
-  --max-tool-calls <number>    Optional local tool-call ceiling.
-  --timeout-ms <number>       Whole-run timeout. Default: 600000; 0 disables it.
+  --max-tool-calls <number>    Legacy optional tool-call ceiling. Prefer --max-model-calls.
+  --timeout-ms <number>       Whole-run timeout. Default: 1200000; 0 requires another global budget.
   --help                     Show this help.
 
 ${budgetHelp}

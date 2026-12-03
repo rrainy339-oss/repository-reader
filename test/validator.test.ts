@@ -44,7 +44,7 @@ async function fixture(t: TestContext, source: string) {
   return { root, map, detection } satisfies ValidationRequest;
 }
 
-test('supports a candidate only with independent current evidence and a documented rule', async (t) => {
+test('supports a candidate from independent current source without requiring a project rule', async (t) => {
   const request = await fixture(t, 'export const creationStatus = "active";\n');
   const reply = { verdict: 'supported', summary: '初始化明确设置 active。', scope: '当前初始化路径。',
     evidence: [{ id: 'own', source: handler, observation: '状态初始化为 active。' }], decisionEvidenceIds: ['own'], ruleIds: ['draft-state'] };
@@ -56,11 +56,16 @@ test('supports a candidate only with independent current evidence and a document
   assert.deepEqual(supported.decisionEvidenceIds, ['own']);
   assert.equal(supported.feedback, null);
 
-  const [fallbackModels, fallbackModel] = provider(reply, [['read_lines', handler]]);
-  const insufficient = await validateCandidate({ ...request, context: { rules: [{ ...requiredRule, provenance: 'inferred' }] } },
-    fallbackModels, fallbackModel);
+  const [fallbackModels, fallbackModel] = provider({ ...reply, ruleIds: [],
+    summary: '当前源码的状态约束足以判断这一条候选。' }, [['read_lines', handler]]);
+  const sourceOnly = await validateCandidate(request, fallbackModels, fallbackModel);
+  assert.equal(sourceOnly.verdict, 'supported');
+  assert.deepEqual(sourceOnly.ruleSources, []);
+
+  const [unreadModels, unreadModel] = provider({ ...reply, ruleIds: [] });
+  const insufficient = await validateCandidate(request, unreadModels, unreadModel);
   assert.equal(insufficient.verdict, 'needs_evidence');
-  assert.ok(insufficient.neededEvidence.some((note) => note.includes('applicable rule')));
+  assert.deepEqual(insufficient.decisionEvidenceIds, []);
 });
 
 test('refutes a candidate using an independently read shared implementation', async (t) => {
@@ -69,7 +74,7 @@ test('refutes a candidate using an independently read shared implementation', as
   await writeFile(join(request.root, shared.path), 'export const createRecord = () => ({ state: "draft" });\n');
   const [models, model] = provider({ verdict: 'refuted', summary: '共享实现返回草稿。', scope: '通过此入口导出的实现。',
     evidence: [{ id: 'shared', source: shared, observation: '创建函数将状态设为 draft。' }], decisionEvidenceIds: ['shared'],
-  }, [['read_lines', handler], ['search_text', { query: 'createRecord' }], ['read_lines', shared]]);
+  }, [['search_text', { query: 'createRecord' }], ['read_lines', shared]]);
   const result = await validateCandidate(request, models, model);
   assert.equal(result.verdict, 'refuted');
   assert.equal(result.evidence[0].source.path, 'shared.js');

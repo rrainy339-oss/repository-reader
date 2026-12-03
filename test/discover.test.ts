@@ -38,14 +38,14 @@ test('plans an initial source review using the saved public repository map', asy
   const result = await planner([detailReview, { ...detailReview, relatedRecordIds: [cloud] }], [
     ['query_map', { kind: 'entry', onlyChanged: true }], ['query_tasks', { targetId: detailPage }],
   ])(request);
-  assert.equal(result.phase, 'initial');
+
   assert.deepEqual(result.run.toolCalls, ['query_map', 'query_tasks']);
   assert.equal(result.actions.length, 1);
   assert.equal(result.actions[0].kind, 'create_task');
-  assert.deepEqual(result.actions[0].evidence.map(({ recordId }) => recordId), [detailPage, cloud]);
+  assert.deepEqual(result.actions[0].relatedRecordIds, [cloud]);
   const savedDetail = request.map.records.find((record) => `entry:${record.subject}` === detailPage);
   assert.ok(savedDetail);
-  assert.deepEqual(result.actions[0].evidence[0].citations, savedDetail.evidence);
+  assert.deepEqual(result.actions[0].startingPoints.slice(0, savedDetail.evidence.length), savedDetail.evidence);
   assert.match(result.discarded[0].reason, /Duplicate/);
 });
 
@@ -63,22 +63,22 @@ test('fills a gap, routes new evidence to existing work, and requests a missing 
   ];
   const result = await planner([
     detailReview,
-    { ...detailReview, targetId: createPage, question: '补查云函数调用者身份的来源', feedbackIds: ['identity-gap'], relatedRecordIds: [cloud] },
+    { kind: 'supplement_task', taskId: existing.id, note: '补查云函数调用者身份的来源', reason: '补充已有检查。',
+      feedbackIds: ['identity-gap'], relatedRecordIds: [cloud] },
     { kind: 'request_repository_read', targetId: cloud, question: '确认详情页调用在云函数内的分派关系。', reason: '地图缺少分派位置。' },
     { ...detailReview, targetId: 'entry:missing' },
     { ...detailReview, targetId: createPage, goalId: 'business-state' },
-    { ...detailReview, feedbackIds: ['identity-gap'] },
+    { ...detailReview, feedbackIds: ['missing-feedback'] },
   ], [['query_coverage', { gapsOnly: true }], ['query_tasks', {}], ['query_map', { query: 'meeting' }]])(request);
 
-  assert.equal(result.phase, 'incremental');
   assert.deepEqual(result.run.toolCalls, ['query_coverage', 'query_tasks', 'query_map']);
-  assert.deepEqual(result.actions.map((action) => action.kind), ['create_task', 'supplement_task', 'request_repository_read']);
+  assert.deepEqual(result.actions.map((action) => action.kind), ['create_task', 'supplement_task', 'request_repository_read', 'create_task']);
   const supplement = result.actions[1];
   assert.equal(supplement.kind, 'supplement_task');
   assert.equal(supplement.taskId, existing.id);
   assert.deepEqual(supplement.feedbackIds, ['identity-gap']);
-  assert.deepEqual(result.discarded.map(({ index }) => index), [3, 4, 5]);
-  assert.match(result.discarded[2].reason, /not linked/);
+  assert.deepEqual(result.discarded.map(({ index }) => index), [3, 5]);
+  assert.match(result.discarded[1].reason, /Unknown feedback ID/);
   assert.deepEqual(request.state.tasks, [existing]);
 });
 

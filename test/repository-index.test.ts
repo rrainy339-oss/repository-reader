@@ -69,7 +69,10 @@ test('indexes readable files, records unsupported and failed sources, and keeps 
   assert.deepEqual((await repository.searchText('broken')).matches.map(({ path }) => path), ['src/broken.js']);
   assert.equal((await repository.readLines('src/other.py', 1, 1)).lines[0].text, 'def other():');
   await assert.rejects(repository.readLines('link/outside.js', 1, 1), /Linked paths/);
-  await assert.rejects(repository.readLines('dist/generated.js', 1, 1), /excluded/);
+  assert.equal((await repository.readLines('dist/generated.js', 1, 1)).lines[0].text, healthy.trim());
+  assert.equal((await repository.readLines('node_modules/example/index.js', 1, 1)).lines[0].text, healthy.trim());
+  assert.deepEqual((await repository.searchText('healthy', 'vendor')).matches.map(({ path }) => path), ['vendor/library/index.js']);
+  await assert.rejects(repository.readLines('.env', 1, 1), /repository-relative/);
   const call = navigation(repository);
   await assert.rejects(call('get_file_symbols', { filePath: '../outside.js' }), /repository-relative/);
   await assert.rejects(call('search_symbols', { name: 'healthy', filePattern: '../**' }), /repository-relative/);
@@ -303,4 +306,34 @@ test('the optional byte scan page resumes without losing later files', async (t)
   const second = await call('search_text', { query: 'target', cursor: first.nextCursor });
   assert.deepEqual(second.matches, [{ path: 'b.txt', line: 1, text: 'target' }]);
   assert.equal(second.truncated, false);
+});
+
+
+test('partial parsing retains clean symbols and reports the incomplete index', async (t) => {
+  const { root, write } = await fixture(t);
+  await write('partial.js', 'function healthy() { return 1; }\nconst broken = 1 + ;\nfunction intact() {}\n');
+  const repository = await Repository.open(root);
+  const index = await repository.index;
+  assert.equal(index.files.get('partial.js')?.parseStatus, 'partial');
+  assert.deepEqual(index.symbolsByFile.get('partial.js')?.map(({ name }) => name), ['healthy', 'intact']);
+  const page = await navigation(repository)('query_files', { parseStatus: 'partial' });
+  assert.equal(page.items[0].path, 'partial.js');
+});
+
+test('adjacent complete reads combine only when their fingerprints match the current file', async (t) => {
+  const { root, write } = await fixture(t);
+  const path = 'sample.txt';
+  await write(path, 'one\ntwo\nthree\nfour\n');
+  const repository = await Repository.open(root);
+  const observed: SourceLines[] = [];
+  const read = navigation(repository, observed);
+  await read('read_lines', { path, startLine: 1, endLine: 2 });
+  await read('read_lines', { path, startLine: 3, endLine: 4 });
+  const range = { path, startLine: 2, endLine: 3 };
+  assert.deepEqual(await verifyReadRange(repository, observed, range), { ...range, sha256: observed[0].sha256 });
+  assert.equal(await verifyReadRange(repository, [observed[0]], range), undefined);
+  await write(path, 'new\ntwo\nthree\nfour\n');
+  await read('read_lines', { path, startLine: 3, endLine: 4 });
+  assert.equal(await verifyReadRange(repository, [observed[0], observed[2]], range), undefined);
+  assert.equal(await verifyReadRange(repository, observed, range), undefined);
 });

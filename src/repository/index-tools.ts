@@ -56,8 +56,8 @@ export function createIndexTools(repository: Repository, onRead?: (source: Sourc
   mapRecords: () => Iterable<MapRecord> = () => [], pageBytes?: number) {
   return [
     tool('query_files', 'Query file index',
-      'List indexed files and parse statuses. Use nextOffset to continue; unsupported and failed text can still be read.',
-      z.strictObject({ ...selector, parseStatus: z.enum(['parsed', 'unsupported', 'failed', 'skipped']).optional() }),
+      'List indexed files and parse statuses. Use nextOffset to continue; partial, unsupported and failed text can still be read.',
+      z.strictObject({ ...selector, parseStatus: z.enum(['parsed', 'partial', 'unsupported', 'failed', 'skipped']).optional() }),
       async (input) => {
         const index = await repository.index;
         const matchesFile = fileFilter(input);

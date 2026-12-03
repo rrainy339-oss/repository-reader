@@ -1,7 +1,6 @@
 import { z } from 'zod';
-import type { SubmissionRead } from '../runtime/agent-runtime.ts';
 import { normalizePath, type Repository, type SourceLines } from './repository.ts';
-import { savedSourceRangeSchema, sourceRangeSchema, verifyReadRange } from './repository-tools.ts';
+import { savedSourceRangeSchema, sourceRangeSchema } from './repository-tools.ts';
 import { stableId } from './source-symbols.ts';
 
 export const nonempty = z.string().trim().min(1);
@@ -35,44 +34,36 @@ function matchesIndexedSource({ index, entry, entity }: Awaited<ReturnType<typeo
   return associatedFile && coversDeclaration && index.files.get(source.path)?.contentHash === source.sha256;
 }
 
-export class TargetReadRequired extends Error {
-  readonly read: SubmissionRead;
-
-  constructor(id: string, read: SubmissionRead) {
-    super(`Indexed target ${id} needs its declaration or associated file read in this planning session.`);
-    this.read = read;
-  }
-}
-
-export async function groundTaskTarget(repository: Repository, observed: SourceLines[], proposal: {
+export async function groundTaskTarget(repository: Repository, proposal: {
   targetId?: string; target?: SourceTargetProposal; source?: z.infer<typeof sourceRangeSchema>;
 }): Promise<TaskTarget> {
+  const index = await repository.index;
+  const id = proposal.targetId;
   const reference = proposal.target?.source ?? proposal.source;
-  if (!reference) {
-    const id = proposal.targetId;
-    if (!id) throw new Error('Supply an existing entry or symbol ID or a file/source target.');
-    const indexed = await indexedTarget(repository, id);
-    const read = observed.findLast((range) => matchesIndexedSource(indexed, range));
-    if (read && await repository.isCurrent(read)) return { kind: indexed.kind, id, source: read };
-    const line = indexed.entity.startLine ?? 1;
-    throw new TargetReadRequired(id, indexed.kind === 'symbol'
-      ? { name: 'get_symbol_code', args: { symbolId: id } }
-      : { name: 'read_lines', args: { path: indexed.entity.filePath, startLine: line, endLine: line } });
+  if (proposal.target || (id && index.files.has(id)) || (!id && reference)) {
+    const kind = proposal.target?.kind ?? (id ? 'file' : 'source');
+    const path = normalizePath(reference?.path ?? id!);
+    const startLine = reference?.startLine ?? 1;
+    const endLine = reference?.endLine ?? startLine;
+    const source = await currentLocation(repository, { path, startLine, endLine });
+    const targetId = sourceTargetId(kind, source);
+    if (id && id !== targetId && (kind !== 'file' || id !== path)) throw new Error('The supplied target ID does not match its path or range.');
+    return { kind, id: targetId, source };
   }
-  const source = await verifyReadRange(repository, observed, { ...reference, path: normalizePath(reference.path) });
-  if (!source) throw new Error('The proposed target source was not fully read or has changed.');
-  if (proposal.target) {
-    const kind = proposal.target.kind;
-    const id = sourceTargetId(kind, source);
-    if (proposal.targetId && id !== proposal.targetId) throw new Error('The supplied target ID does not match its source.');
-    return { kind, id, source };
-  }
-  if (!proposal.targetId) throw new Error('Supply an existing entry or symbol ID or a file/source target.');
-  const indexed = await indexedTarget(repository, proposal.targetId);
-  if (!matchesIndexedSource(indexed, source)) {
-    throw new Error('The current evidence must cover the indexed target declaration or its associated file.');
-  }
-  return { kind: indexed.kind, id: proposal.targetId, source };
+  if (!id) throw new Error('Supply an indexed target ID or a source location.');
+  const indexed = await indexedTarget(repository, id);
+  const startLine = indexed.entity.startLine ?? 1;
+  const source = await currentLocation(repository, reference ?? { path: indexed.entity.filePath,
+    startLine, endLine: indexed.entity.endLine ?? startLine });
+  if (!matchesIndexedSource(indexed, source)) throw new Error('The indexed target does not match the current source location.');
+  return { kind: indexed.kind, id, source };
+}
+
+async function currentLocation(repository: Repository, range: z.infer<typeof sourceRangeSchema>) {
+  const path = normalizePath(range.path);
+  const { sha256, totalLines } = await repository.readLines(path, 1, 1);
+  if (range.endLine > totalLines) throw new Error('The target extends beyond the end of the source file.');
+  return { ...range, path, sha256 };
 }
 
 export async function verifyTaskTarget(repository: Repository, id: string, target: TaskTarget) {

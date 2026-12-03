@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 const count = z.number().int().nonnegative();
+const defaultTimeoutMs = 1_200_000;
 const networkTimer = count.max(2_147_483_647);
 const budgetSchema = z.object({
   maxModelCalls: count.optional(), maxTokens: count.optional(), maxCostUsd: z.number().nonnegative().optional(),
@@ -14,7 +15,7 @@ export type BudgetRequest = {
   signal?: AbortSignal;
 };
 export type SessionRequest = BudgetRequest & { runBudget?: RunBudget; maxToolCalls?: number };
-export type StopReason = 'timeout' | 'model_calls' | 'tokens' | 'cost' | 'context' | 'no_progress';
+export type StopReason = 'timeout' | 'model_calls' | 'tokens' | 'cost' | 'context';
 
 export class RunStopped extends Error {
   readonly reason: StopReason;
@@ -55,13 +56,17 @@ export class RunBudget {
   private costUsd = 0;
 
   constructor(request: BudgetRequest = {}) {
-    this.limits = budgetSchema.parse({
+    const limits = budgetSchema.parse({
       maxModelCalls: envNumber('REPO_READER_MAX_MODEL_CALLS'),
       maxTokens: envNumber('REPO_READER_MAX_TOKENS'),
       maxCostUsd: envNumber('REPO_READER_MAX_COST_USD'),
-      timeoutMs: request.timeoutMs ?? envNumber('REPO_READER_TIMEOUT_MS') ?? 600_000,
+      timeoutMs: request.timeoutMs ?? envNumber('REPO_READER_TIMEOUT_MS') ?? defaultTimeoutMs,
       ...request.budget,
     });
+    if (!limits.timeoutMs && !limits.maxModelCalls && !limits.maxTokens && !limits.maxCostUsd && !request.signal) {
+      limits.timeoutMs = defaultTimeoutMs;
+    }
+    this.limits = limits;
     if (this.limits.timeoutMs) this.deadline = AbortSignal.timeout(this.limits.timeoutMs);
     this.signal = AbortSignal.any([...(request.signal ? [request.signal] : []), ...(this.deadline ? [this.deadline] : [])]);
   }

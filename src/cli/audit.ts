@@ -12,8 +12,8 @@ Options:
   --goal <text>                 Optional audit objective and scope.
   --context <file>              Optional business rules, with documented provenance.
   --provider <name>             openai, anthropic, minimax, or minimax-cn. Default: openai.
-  --max-subagent-calls <number>  Optional subagent dispatch ceiling.
-  --timeout-ms <number>         Whole-run timeout. Default: 600000; 0 disables it.
+  --max-subagent-calls <number>  Legacy optional subagent dispatch ceiling. Prefer --max-model-calls.
+  --timeout-ms <number>         Whole-run timeout. Default: 1200000; 0 requires another global budget.
   --out <file>                  Write the report to a new UTF-8 file. Default: stdout.
   --help                        Show this help.
 

@@ -3,7 +3,7 @@ import { collectEntryPoints, wxmlBindings, type EntryPointRecord } from './entry
 import { createSourceParser, grammarFor, type EntryHint, type SymbolRecord } from './source-symbols.ts';
 import type { SourceLines } from './repository.ts';
 
-export type ParseStatus = 'parsed' | 'unsupported' | 'failed' | 'skipped';
+export type ParseStatus = 'parsed' | 'partial' | 'unsupported' | 'failed' | 'skipped';
 export type FileRecord = {
   path: string;
   language?: string;
@@ -56,7 +56,7 @@ export async function buildRepositoryIndex(sources: AsyncIterable<IndexSource>, 
           const parsed = parser.parse(path, grammar, text);
           for (const symbol of parsed.symbols) symbols.push(symbol);
           if (parsed.hints.length) hints.set(path, parsed.hints);
-          file.parseStatus = 'parsed';
+          file.parseStatus = parsed.partial ? (parsed.symbols.length || parsed.hints.length ? 'partial' : 'failed') : 'parsed';
         } catch {
           file.parseStatus = 'failed';
         }

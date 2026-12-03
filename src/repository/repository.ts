@@ -10,13 +10,13 @@ const decoder = new TextDecoder('utf-8', { fatal: true });
 
 function excluded(name: string): boolean {
   const lower = name.toLowerCase();
-  return ['.git', 'node_modules', '.npm-cache', '.ssh', '.aws', '.npmrc'].includes(lower)
+  return ['.git', '.local-bench', '.npm-cache', '.ssh', '.aws', '.npmrc'].includes(lower)
     || /^\.env(?:\.|$)/.test(lower)
     || /\.(?:key|pem|p12|pfx)$/.test(lower);
 }
 
 function validPathPart(part: string) {
-  return part && part !== '.' && part !== '..' && !/[:\\\x00-\x1f]/.test(part) && !excluded(part);
+  return part && part !== '.' && part !== '..' && (process.platform !== 'win32' || !/[. ]$/.test(part)) && !/[:\\\x00-\x1f]/.test(part) && !excluded(part);
 }
 
 export function normalizePath(input: string): string {
@@ -28,7 +28,7 @@ export function normalizePath(input: string): string {
   return path;
 }
 
-const excludedDirectories = new Set(['.local-bench', 'dist', 'build', 'coverage', 'vendor', 'miniprogram_npm', '.next', '.nuxt']);
+const defaultSkippedDirectories = new Set(['node_modules', 'dist', 'build', 'coverage', 'vendor', 'miniprogram_npm', '.next', '.nuxt']);
 
 function childPath(directory: string, name: string): string {
   return directory === '.' ? name : `${directory}/${name}`;
@@ -96,25 +96,21 @@ export class Repository {
     }
     const info = await lstat(absolute);
     if (!info.isDirectory() && !info.isFile()) throw new UnsupportedFile('Not a regular file or directory.');
-    const parts = path.toLowerCase().split('/');
-    if (parts.slice(0, info.isDirectory() ? parts.length : -1).some((part) => excludedDirectories.has(part))) {
-      throw new UnsupportedFile('Dependency and generated directories are excluded.');
-    }
     return { path, absolute: canonical, info };
   }
 
-  private async entries(directory: string) {
+  private async entries(directory: string, skipGenerated = false) {
     const { absolute, info } = await this.resolvePath(directory);
     if (!info.isDirectory()) throw new Error('Expected a directory.');
     const entries = await readdir(absolute, { withFileTypes: true });
     return entries.filter((entry) => validPathPart(entry.name)
-      && (entry.isFile() || (entry.isDirectory() && !excludedDirectories.has(entry.name.toLowerCase()))))
+      && (entry.isFile() || (entry.isDirectory() && (!skipGenerated || !defaultSkippedDirectories.has(entry.name.toLowerCase())))))
       .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   }
 
   async listFiles(directory = '.', offset = 0, limit = 100) {
     const path = normalizePath(directory);
-    const entries = await this.entries(path);
+    const entries = await this.entries(path, path === '.');
     return {
       path,
       entries: entries.slice(offset, offset + limit).map((entry) => ({
@@ -197,11 +193,11 @@ export class Repository {
     return { bytes: source.bytes, sha256, totalLines: source.lines.length };
   }
 
-  private async *files(path: string, signal?: AbortSignal, isRoot = true): AsyncGenerator<string> {
+  private async *files(path: string, signal?: AbortSignal, isRoot = true, skipGenerated = path === '.'): AsyncGenerator<string> {
     signal?.throwIfAborted();
     let entries;
     try {
-      entries = await this.entries(path);
+      entries = await this.entries(path, skipGenerated);
     } catch (error) {
       if (isRoot || !unavailable(error)) throw error;
       return;
@@ -209,7 +205,7 @@ export class Repository {
     for (const entry of entries) {
       signal?.throwIfAborted();
       const child = childPath(path, entry.name);
-      if (entry.isDirectory()) yield* this.files(child, signal, false);
+      if (entry.isDirectory()) yield* this.files(child, signal, false, skipGenerated);
       else yield child;
     }
   }

@@ -100,13 +100,13 @@ test('Main plans from source without a map and runs a priority batch without Mai
   assert.equal(result.error, null);
   assert.equal(result.map, null);
   assert.equal(result.repositoryReads.length, 0);
-  assert.equal(result.plans[0].phase, 'initial');
+  assert.equal(result.plans[0].actions.length, 2);
   assert.equal(result.subagentCalls, 3);
   assert.deepEqual(result.run?.toolCalls, ['run_discover', 'run_task_batch', 'get_audit_state']);
   assert.equal(result.status, 'queue_drained');
 });
 
-test('Detection batches duplicate leads into an incremental plan and skips already covered questions', async (t) => {
+test('Detection reports exact duplicate leads once and Discover can plan from them', async (t) => {
   const { faux, run } = await fixture(t);
   const question = '服务层是否在其他入口初始化状态？';
   const lead = { question, reason: '多个入口使用该服务。', evidenceIds: ['service'] };
@@ -115,33 +115,31 @@ test('Detection batches duplicate leads into an incremental plan and skips alrea
     ...firstPlan(proposal()),
     call('run_task_batch', { taskIds: ['task-1'] }), read(), read(service),
     reply(detection({ evidence: [evidence(), evidence(service, 'service')],
-      leads: [lead, { ...lead, reason: '另一个描述。' }, { ...lead, question: proposal().question, evidenceIds: ['original'] }] })),
+      leads: [lead, lead] })),
     ({ messages }) => {
       const batch = output(messages, 'run_task_batch');
       assert.equal(batch.stop, 'strategy_signal');
-      assert.equal(batch.state.planning.newFeedback, 1);
-      return call('run_discover', { phase: 'incremental' });
+      assert.equal(batch.state.planning.feedbackCount, 1);
+      return call('run_discover');
     },
     ({ messages }) => {
       const plan = input(messages);
-      assert.equal(plan.phase, 'incremental');
-      assert.equal(plan.newLeads.length, 1);
-      assert.equal(plan.newLeads[0].question, question);
-      assert.equal(plan.newLeads[0].evidence[0].path, service.path);
-      assert.deepEqual(plan.relevantFeedback, []);
-      leadId = plan.newLeads[0].id;
+      assert.equal(plan.feedback.length, 1);
+      assert.equal(plan.feedback[0].question, question);
+      assert.equal(plan.feedback[0].evidence[0].path, service.path);
+      leadId = plan.feedback[0].id;
       return read(service);
     },
     () => reply({ actions: [proposal(service, question, { feedbackIds: [leadId] })],
       feedbackOutcomes: [{ feedbackId: leadId, status: 'addressed', reason: '新任务覆盖该入口。' }] }),
     call('run_task_batch', { module: 'service.js' }), read(service),
-    reply(detection({ evidence: [evidence(service)], leads: [{ ...lead, evidenceIds: ['original'] }] })),
+    reply(detection({ evidence: [evidence(service)] })),
     reply({ summary: '增量检查结束。' }),
   ]);
   const result = await run();
   assert.equal(result.error, null);
-  assert.deepEqual(result.plans.map(({ phase }) => phase), ['initial', 'incremental']);
-  assert.deepEqual(result.plans[1].planning.feedbackIds, [leadId]);
+  assert.equal(result.plans.length, 2);
+  assert.deepEqual(result.feedback[0].workIds, ['task-2']);
   assert.equal(result.feedback.length, 1);
   assert.equal(result.feedback[0].status, 'processed');
   assert.equal(result.tasks[1].action.discoverySources[0].kind, 'detection_lead');
@@ -162,7 +160,7 @@ test('Discover retains untouched feedback and the remaining part of a lead after
       ({ question, reason: '需另行检查服务。', evidenceIds: ['service'] })) })),
     call('run_discover'),
     ({ messages }) => {
-      const leads = input(messages).newLeads;
+      const leads = input(messages).feedback;
       firstId = leads.find(({ question }: { question: string }) => question === first).id;
       secondId = leads.find(({ question }: { question: string }) => question === second).id;
       return read(service);
@@ -172,24 +170,25 @@ test('Discover retains untouched feedback and the remaining part of a lead after
     call('run_task_batch', { taskIds: ['task-2'] }), read(service), reply(detection({ evidence: [evidence(service)] })),
     call('run_discover'),
     ({ messages }) => {
-      assert.match(output(messages, 'run_discover').error, /no pending planning signal/);
-      return reply({ summary: '本轮工作已执行，两个线索仍有缺口。' });
+      assert.deepEqual(input(messages).feedback.map(({ id }: { id: string }) => id), [firstId, secondId]);
+      return reply({ actions: [] });
     },
+    reply({ summary: '本轮工作已执行，两个线索仍有缺口。' }),
   ]);
   const result = await run();
   assert.equal(result.error, null);
   assert.equal(result.status, 'work_remaining');
   assert.equal(result.pending.pendingTasks.length, 0);
-  assert.equal(result.pending.discoverReady, false);
+  assert.equal(result.pending.discoverReady, true);
   assert.equal(result.pending.repositoryCoverage, 'unknown');
   const outstanding = new Map(result.pending.unresolvedFeedback.map((item) => [item.id, item]));
   assert.deepEqual(outstanding.get(firstId)?.remainingQuestions, [remaining]);
   assert.deepEqual(outstanding.get(firstId)?.workIds, ['task-2']);
-  assert.match(outstanding.get(secondId)?.reasonUnresolved ?? '', /no complete disposition/);
-  assert.equal(result.plans.length, 2);
+  assert.equal(result.feedback.find(({ id }) => id === secondId)?.status, 'pending');
+  assert.equal(result.plans.length, 3);
 });
 
-test('a rejected action and a false coverage claim leave the source lead unresolved', async (t) => {
+test('a rejected action and a disposition citing a missing task leave the source lead unresolved', async (t) => {
   const { faux, run } = await fixture(t);
   const question = '服务是否在单独入口设定默认值？';
   let feedbackId = '';
@@ -200,23 +199,23 @@ test('a rejected action and a false coverage claim leave the source lead unresol
       leads: [{ question, reason: '有独立实现。', evidenceIds: ['service'] }] })),
     call('run_discover'),
     ({ messages }) => {
-      feedbackId = input(messages).newLeads[0].id;
-      return reply({ actions: [proposal(service, question, { feedbackIds: [feedbackId] })],
+      feedbackId = input(messages).feedback[0].id;
+      return reply({ actions: [proposal({ ...service, endLine: 99 }, question, { feedbackIds: [feedbackId] })],
         feedbackOutcomes: [{ feedbackId, status: 'addressed', reason: '服务专项已安排。' }] });
     },
     ({ messages }) => {
       assert.equal(output(messages, 'run_discover').discarded, 1);
-      return call('get_audit_state', { view: 'revisitable_planning' });
+      return call('get_audit_state', { view: 'feedback' });
     },
     ({ messages }) => {
       const { items } = output(messages, 'get_audit_state');
       assert.deepEqual(items.map(({ id }: { id: string }) => id), [feedbackId]);
-      return call('run_discover', { focus: '复查主入口是否能覆盖服务线索', revisitFeedbackIds: [items[0].id] });
+      return call('run_discover', { focus: '复查主入口是否能覆盖服务线索', feedbackIds: [items[0].id] });
     },
     ({ messages }) => {
-      assert.match(input(messages).newLeads[0].reasonUnresolved, /not fully read/);
+      assert.match(input(messages).feedback[0].reasonUnresolved, /No linked proposal/);
       return reply({ actions: [], feedbackOutcomes: [{ feedbackId, status: 'covered', reason: '已有入口任务。',
-        taskIds: ['task-1'] }] });
+        taskIds: ['missing-task'] }] });
     },
     reply({ summary: '服务线索仍待检查。' }),
   ]);
@@ -225,7 +224,7 @@ test('a rejected action and a false coverage claim leave the source lead unresol
   assert.equal(result.tasks.length, 1);
   assert.deepEqual(result.plans[1].discarded[0].feedbackIds, [feedbackId]);
   assert.equal(result.pending.unresolvedFeedback[0].id, feedbackId);
-  assert.match(result.pending.unresolvedFeedback[0].reasonUnresolved ?? '', /source-linked coverage/);
+  assert.match(result.pending.unresolvedFeedback[0].reasonUnresolved ?? '', /missing or no tasks/);
   assert.equal(result.pending.discoverReady, false);
 });
 
@@ -233,12 +232,12 @@ test('Discover can close a lead linked to eligible existing source work without 
   const { faux, run } = await fixture(t);
   const question = '服务如何选择初始值？';
   faux.setResponses([
-    ...firstPlan(proposal(), proposal(service, '服务的初始化规则是什么？', { expectedEvidence: [question] })),
+    ...firstPlan(proposal(), proposal(service, '服务入口怎样决定新记录的默认状态？', { expectedEvidence: ['查看默认值的来源。'] })),
     call('run_task_batch', { taskIds: ['task-1'] }), read(), read(service),
     reply(detection({ evidence: [evidence(), evidence(service, 'service')],
       leads: [{ question, reason: '检查独立实现。', evidenceIds: ['service'] }] })),
     call('run_discover'),
-    ({ messages }) => reply({ actions: [], feedbackOutcomes: [{ feedbackId: input(messages).newLeads[0].id,
+    ({ messages }) => reply({ actions: [], feedbackOutcomes: [{ feedbackId: input(messages).feedback[0].id,
       status: 'covered', reason: '已有任务检查该函数的初始化规则。', taskIds: ['task-2'] }] }),
     call('run_task_batch', { taskIds: ['task-2'] }), read(service), reply(detection({ evidence: [evidence(service)] })),
     reply({ summary: '已有任务已检查该线索。' }),
@@ -252,35 +251,36 @@ test('Discover can close a lead linked to eligible existing source work without 
   assert.equal(result.status, 'queue_drained');
 });
 
-test('an unapplied supplement cannot close a previously recorded independent question', async (t) => {
+test('Main can reopen processed feedback and re-execute a completed task on the same source', async (t) => {
   const { faux, run } = await fixture(t);
-  const remaining = '检查服务端状态回收。';
   let feedbackId = '';
-  const action = () => ({ kind: 'supplement_task', taskId: 'task-1', note: '检查初始化的影响。', reason: '已有任务可复用。',
-    feedbackIds: [feedbackId] });
   faux.setResponses([
     ...firstPlan(proposal()),
     call('run_task_batch'), read(),
-    reply(detection({ leads: [{ question: '检查初始化和状态回收。', reason: '状态管理源码相关。', evidenceIds: ['original'] }] })),
+    reply(detection({ leads: [{ question: '检查初始化。', reason: '状态管理。', evidenceIds: ['original'] }] })),
     call('run_discover'),
     ({ messages }) => {
-      feedbackId = input(messages).newLeads[0].id;
-      return reply({ actions: [action()], feedbackOutcomes: [{ feedbackId, status: 'addressed', reason: '已覆盖初始化。',
-        remainingQuestions: [remaining] }] });
+      feedbackId = input(messages).feedback[0].id;
+      return reply({ actions: [], feedbackOutcomes: [{ feedbackId, status: 'covered', reason: '已有初始化检查。',
+        taskIds: ['task-1'] }] });
     },
-    () => call('run_discover', { focus: '检查余下的回收问题', revisitFeedbackIds: [feedbackId] }),
-    () => reply({ actions: [action()], feedbackOutcomes: [{ feedbackId, status: 'addressed', reason: '已处理回收。',
-      addressedQuestions: [remaining] }] }),
+    () => call('run_discover', { feedbackIds: [feedbackId] }),
     ({ messages }) => {
-      assert.equal(output(messages, 'run_discover').supplemented, 0);
-      return reply({ summary: '原补充任务不涵盖状态回收。' });
+      assert.equal(input(messages).feedback[0].status, 'processed');
+      return reply({ actions: [{ kind: 'supplement_task', taskId: 'task-1', note: '重新检查默认值。',
+        reason: '先前范围过窄。', feedbackIds: [feedbackId] }],
+        feedbackOutcomes: [{ feedbackId, status: 'deferred', reason: '等待额外的调查。' }] });
     },
+    call('run_task_batch', { taskIds: ['task-1'] }), read(), reply(detection()),
+    call('run_task_batch', { taskIds: ['task-1'], reinvestigate: true }), read(), reply(detection()),
+    reply({ summary: '已重新执行任务。' }),
   ]);
   const result = await run();
   assert.equal(result.error, null);
-  assert.equal(result.plans[2].actions.length, 1);
-  assert.deepEqual(result.pending.unresolvedFeedback[0].remainingQuestions, [remaining]);
-  assert.match(result.pending.unresolvedFeedback[0].reasonUnresolved ?? '', /No linked proposal was applied/);
+  assert.equal(result.tasks.length, 1);
+  assert.equal(result.tasks[0].attempts.length, 3);
+  assert.equal(result.feedback[0].history?.[0].status, 'processed');
+  assert.equal(result.feedback[0].status, 'unresolved');
 });
 
 test('selected tasks take turns and different requests can receive the same conclusion', async (t) => {
@@ -381,14 +381,15 @@ test('a concrete Validator request goes directly to the original Detection task 
       const [requested] = task.previousInvestigation.requests;
       ({ candidateId } = requested);
       requestId = requested.evidenceRequests[0].id;
-      assert.deepEqual(requested.evidenceRequests, [{ id: requestId, question: gap }]);
+      assert.equal(requested.evidenceRequests.length, 1);
+      assert.equal(requested.evidenceRequests[0].question, gap);
       assert.equal(requested.claim, second.claim);
       assert.equal(requested.rule, second.rule);
       assert.equal(task.previousInvestigation.summary, first.claim);
       assert.equal(task.previousInvestigation.evidence[0].source.path, handler.path);
       return read();
     },
-    () => reply(detection({ candidates: [{ ...second, claim: revisedClaim, priorCandidateId: candidateId }],
+    () => reply(detection({ candidates: [{ ...second, claim: revisedClaim, rule: '采用更新后的业务约束。', priorCandidateId: candidateId }],
       supplementResults: [{ requestId, status: 'resolved', conclusion: '入口写入常量，服务读取该值且无额外默认值。', evidenceIds: ['original'] }] })),
     ({ messages }) => {
       assert.equal(input(messages).claim, revisedClaim);
@@ -408,11 +409,12 @@ test('a concrete Validator request goes directly to the original Detection task 
   assert.deepEqual(result.candidates.map(({ status }) => status), ['supported', 'refuted']);
   assert.equal(result.candidates[1].candidateId, candidateId);
   assert.equal(result.candidates[1].claim, revisedClaim);
+  assert.equal(result.candidates[1].versions.length, 2);
   assert.deepEqual(result.feedback.map(({ kind, status }) => [kind, status]), [['verification_gap', 'resolved']]);
   assert.equal(result.pending.discoverReady, false);
 });
 
-test('unrelated evidence and a repeated candidate leave the original request unresolved', async (t) => {
+test('an exact duplicate candidate leaves the unanswered original request unresolved', async (t) => {
   const { faux, run } = await fixture(t);
   const unresolved = candidate('服务入口状态值有误。');
   const gap = '定位服务层初始值。';
@@ -421,7 +423,7 @@ test('unrelated evidence and a repeated candidate leave the original request unr
     call('run_task_batch'), read(), reply(detection({ candidates: [unresolved] })),
     read(), reply(decision('needs_evidence', handler, { neededEvidence: [gap] })),
     read(), read(service), reply(detection({ evidence: [evidence(), evidence(service, 'unrelated')],
-      candidates: [candidate(unresolved.claim, ['original', 'unrelated'])] })),
+      candidates: [unresolved] })),
     call('run_task_batch', { taskIds: ['task-1'] }),
     ({ messages }) => {
       const batch = output(messages, 'run_task_batch');
@@ -433,7 +435,7 @@ test('unrelated evidence and a repeated candidate leave the original request unr
   const result = await run();
   assert.equal(result.error, null);
   assert.equal(result.status, 'work_remaining');
-  assert.equal(result.tasks[0].starts, 2);
+  assert.equal(result.tasks[0].attempts.length, 2);
   assert.equal(result.tasks[0].attempts[1].validations.length, 0);
   assert.equal(result.coverage[0].status, 'needs_evidence');
   assert.equal(result.feedback[0].status, 'unresolved');
@@ -444,25 +446,41 @@ test('unrelated evidence and a repeated candidate leave the original request unr
   assert.equal(result.pending.discoverReady, false);
 });
 
-test('Main can explore a focused direction without a pending planning signal', async (t) => {
+test('Main can repeat global and focused discovery without a pending planning signal', async (t) => {
   const { faux, run } = await fixture(t);
   const focus = '核对服务层独立入口。';
   faux.setResponses([
     call('run_discover'), reply({ actions: [] }),
+    call('run_discover'), reply({ actions: [] }),
     call('run_discover', { focus }),
     ({ messages }) => {
       assert.equal(input(messages).focus, focus);
-      assert.equal(input(messages).phase, 'incremental');
+      assert.deepEqual(input(messages).feedback, []);
       return reply({ actions: [] });
     },
-    reply({ summary: '完成两次定向规划。' }),
+    reply({ summary: '完成全局和定向规划。' }),
   ]);
   const result = await run();
   assert.equal(result.error, null);
-  assert.equal(result.plans.length, 2);
-  assert.equal(result.plans[1].planning.focus, focus);
-  assert.deepEqual(result.plans[1].planning.feedbackIds, []);
+  assert.equal(result.plans.length, 3);
+  assert.equal(result.plans[2].focus, focus);
   assert.equal(result.pending.discoverReady, false);
+});
+
+test('distinct questions for one target and goal receive independent task IDs', async (t) => {
+  const { faux, run } = await fixture(t);
+  const questions = ['Which account owns the record?', 'Which fields can change?', 'Which roles may update it?'];
+  faux.setResponses([
+    call('run_discover'),
+    reply({ actions: [...questions.map((question) => proposal(handler, question)), proposal(handler, questions[0])] }),
+    reply({ summary: 'Three distinct checks were queued.' }),
+  ]);
+  const result = await run();
+  assert.equal(result.error, null);
+  assert.deepEqual(result.tasks.map(({ action }) => action.question), questions);
+  assert.equal(new Set(result.tasks.map(({ action }) => action.targetId)).size, 1);
+  assert.equal(new Set(result.tasks.map(({ action }) => action.goalId)).size, 1);
+  assert.deepEqual(result.coverage.map(({ taskId }) => taskId), ['task-1', 'task-2', 'task-3']);
 });
 
 test('a mapless Discover can request focused repository context when planning needs it', async (t) => {
@@ -471,7 +489,7 @@ test('a mapless Discover can request focused repository context when planning ne
   const focus = '记录服务';
   faux.setResponses([
     call('run_discover'), reply({ actions: [{ kind: 'request_repository_read', focus, question, reason: '需要业务背景。' }] }),
-    call('run_repository_requests', { readRequestId: 'read-1' }),
+    call('run_repository', { readRequestId: 'read-1' }),
     ({ messages }) => {
       assert.equal(input(messages).goal, question);
       assert.deepEqual(input(messages).focus, [focus]);
@@ -508,7 +526,7 @@ test('Validator routes independent leads and coverage gaps to planning, and repo
       const context = items.find(({ kind }: { kind: string }) => kind === 'repository_context');
       assert.equal(context.question, repositoryQuestion);
       contextId = context.id;
-      return call('run_repository_requests', { taskId: 'task-1', focus: ['创建服务'] });
+      return call('run_repository', { taskId: 'task-1', focus: ['创建服务'] });
     },
     ({ messages }) => {
       assert.equal(input(messages).goal, repositoryQuestion);
@@ -520,21 +538,21 @@ test('Validator routes independent leads and coverage gaps to planning, and repo
       description: '定义创建路径。', basis: 'observed', evidence: [handler] }], unresolved: [],
       answers: [{ requestId: contextId, status: 'answered', summary: '身份来自服务端。', evidence: [service] }] }),
     ({ messages }) => {
-      assert.equal(output(messages, 'run_repository_requests').answers[0].status, 'unresolved');
-      return call('run_repository_requests', { taskId: 'task-1', focus: ['身份来源'], retryUnresolved: true });
+      assert.equal(output(messages, 'run_repository').answers[0].status, 'unresolved');
+      return call('run_repository', { taskId: 'task-1', focus: ['身份来源'] });
     },
     read(service),
     () => reply({ summary: '补读服务实现。', records: [], unresolved: [],
       answers: [{ requestId: contextId, status: 'answered', summary: '服务入口从已读实现取得身份。', evidence: [service] }] }),
-    call('run_repository_requests', { taskId: 'task-1' }),
+    call('run_repository', { taskId: 'task-1' }),
     ({ messages }) => {
-      assert.match(output(messages, 'run_repository_requests').error, /no eligible repository questions/);
-      return call('run_discover', { taskId: 'task-1' });
+      assert.match(output(messages, 'run_repository').error, /No open repository questions/);
+      return call('run_discover');
     },
     ({ messages }) => {
-      assert.equal(input(messages).newLeads[0].question, lead.question);
-      assert.deepEqual(input(messages).relevantFeedback.map(({ kind }: { kind: string }) => kind), ['coverage_gap']);
-      coverageId = input(messages).relevantFeedback[0].id;
+      const items = input(messages).feedback;
+      assert.equal(items.find(({ kind }: { kind: string }) => kind === 'discovery_lead').question, lead.question);
+      coverageId = items.find(({ kind }: { kind: string }) => kind === 'coverage_gap').id;
       return read();
     },
     () => reply({ actions: [], feedbackOutcomes: [{ feedbackId: coverageId,
@@ -545,12 +563,11 @@ test('Validator routes independent leads and coverage gaps to planning, and repo
   assert.equal(result.error, null);
   assert.equal(result.findings.length, 1);
   assert.equal(result.repositoryReads.length, 2);
-  assert.deepEqual(result.plans[1].planning.repositoryRecordIds, ['module:创建服务']);
-  assert.equal(result.plans[1].planning.feedbackIds.length, 2);
+  assert.equal(result.plans[1].feedbackOutcomes[0].feedbackId, coverageId);
   assert.equal(result.feedback.find(({ id }) => id === contextId)?.status, 'resolved');
   assert.equal(result.feedback.find(({ kind }) => kind === 'coverage_gap')?.status, 'not_applicable');
   assert.equal(result.pending.pendingTasks.length, 0);
-  assert.equal(result.pending.unresolvedFeedback[0].kind, 'discovery_lead');
+  assert.equal(result.feedback.find(({ kind }) => kind === 'discovery_lead')?.status, 'pending');
 });
 
 test('an answered blocking Repository question returns to the original Detection task once', async (t) => {
@@ -565,19 +582,22 @@ test('an answered blocking Repository question returns to the original Detection
       leads: [{ kind: 'repository_context', blocking: true, question, reason: '初始化取决于服务层。', evidenceIds: ['original'] }] })),
     ({ messages }) => {
       requestId = output(messages, 'run_task_batch').state.strategySignals[0].id;
-      return call('run_repository_requests', { taskId: 'task-1' });
+      return call('run_repository', { taskId: 'task-1' });
     },
     read(),
     () => reply({ summary: '找到调用侧。', records: [], unresolved: [],
       answers: [{ requestId, status: 'partial', summary: '只确认了调用入口。', evidence: [handler] }] }),
     ({ messages }) => {
-      assert.equal(output(messages, 'run_repository_requests').answers[0].status, 'unresolved');
+      assert.equal(output(messages, 'run_repository').answers[0].status, 'partial');
       return call('run_task_batch');
     },
     ({ messages }) => {
-      assert.equal(output(messages, 'run_task_batch').investigations, 0);
-      return call('run_repository_requests', { taskId: 'task-1', focus: ['创建服务'], retryUnresolved: true });
+      assert.equal(input(messages).repositoryContext[0].status, 'partial');
+      assert.equal(input(messages).repositoryContext[0].evidence[0].path, handler.path);
+      return read();
     },
+    reply(detection({ assessment: { status: 'inconclusive', summary: '调用端仍缺少定义。' } })),
+    call('run_repository', { taskId: 'task-1' }),
     read(service),
     () => reply({ summary: '找到定义。', records: [], unresolved: [],
       answers: [{ requestId, status: 'answered', summary: answer, evidence: [service] }] }),
@@ -602,7 +622,7 @@ test('an answered blocking Repository question returns to the original Detection
   const result = await run();
   assert.equal(result.error, null);
   assert.equal(result.feedback[0].status, 'resolved');
-  assert.equal(result.tasks[0].starts, 2);
+  assert.equal(result.tasks[0].attempts.length, 3);
   assert.equal(result.status, 'queue_drained');
 });
 
@@ -625,7 +645,7 @@ test('a Validator Repository answer resumes its candidate and independent supple
     ] })),
     ({ messages }) => {
       contextId = output(messages, 'run_task_batch').state.strategySignals[0].id;
-      return call('run_repository_requests', { taskId: 'task-1' });
+      return call('run_repository', { taskId: 'task-1' });
     },
     read(service),
     () => reply({ summary: '定位服务。', records: [], unresolved: [],
@@ -642,7 +662,7 @@ test('a Validator Repository answer resumes its candidate and independent supple
       return read(service);
     },
     () => reply(detection({ evidence: [evidence(service)], candidates: [
-      candidate(newClaim), { ...candidate(unlinkedClaim), priorCandidateId: 'task-1-candidate-1' },
+      candidate(newClaim), { ...candidate(unlinkedClaim), priorCandidateId: 'unknown-candidate' },
     ], supplementResults: [{ requestId, status: 'resolved', conclusion: '服务声明直接指定了默认值。', evidenceIds: ['original'] }] })),
     read(), read(service),
     () => reply(decision('refuted', service, { addressedRequests: [{ requestId, evidenceIds: ['own'] }] })),
@@ -664,11 +684,11 @@ test('a Validator Repository answer resumes its candidate and independent supple
   assert.deepEqual(result.candidates.map(({ claim, status }) => [claim, status]),
     [[confirmed.claim, 'supported'], [pending.claim, 'refuted'], [newClaim, 'supported'], [unlinkedClaim, 'refuted']]);
   assert.equal(result.candidates[1].candidateId, candidateId);
-  assert.equal(result.tasks[0].attempts[1].candidateLinkIssues?.[0].priorCandidateId, 'task-1-candidate-1');
-  assert.match(result.tasks[0].attempts[1].candidateLinkIssues?.[0].reason ?? '', /active supplement request/);
+  assert.equal(result.tasks[0].attempts[1].candidateLinkIssues?.[0].priorCandidateId, 'unknown-candidate');
+  assert.match(result.tasks[0].attempts[1].candidateLinkIssues?.[0].reason ?? '', /unknown to this task/);
 });
 
-test('same source range does not cover a different security question', async (t) => {
+test('Discover can leave a distinct security question open at a previously reviewed source range', async (t) => {
   const { faux, run } = await fixture(t);
   faux.setResponses([
     ...firstPlan(proposal(handler, '初始记录归属哪个账户？', { expectedEvidence: ['确认创建时的账户归属。'] })),
@@ -676,23 +696,23 @@ test('same source range does not cover a different security question', async (t)
       { question: '调用端是否能修改只读字段？', reason: '同一入口也处理字段更新。', evidenceIds: ['original'] },
     ] })),
     call('run_discover'),
-    ({ messages }) => reply({ actions: [], feedbackOutcomes: [{ feedbackId: input(messages).newLeads[0].id,
-      status: 'covered', reason: '已有任务包含这行源码。', taskIds: ['task-1'] }] }),
+    ({ messages }) => reply({ actions: [], feedbackOutcomes: [{ feedbackId: input(messages).feedback[0].id,
+      status: 'deferred', reason: '此处的字段授权还未调查。' }] }),
     reply({ summary: '字段权限仍需检查。' }),
   ]);
   const result = await run();
   assert.equal(result.error, null);
   assert.equal(result.pending.unresolvedFeedback.length, 1);
-  assert.match(result.pending.unresolvedFeedback[0].reasonUnresolved ?? '', /same security question/);
+  assert.match(result.pending.unresolvedFeedback[0].reasonUnresolved ?? '', /字段授权还未调查/);
 });
 
-for (const scenario of ['fresh evidence', 'repeat', 'separate open question'] as const) {
+for (const scenario of ['fresh evidence', 'repeat', 'same range with new observation', 'separate open question'] as const) {
   test('a repeated request preserves its ID and uses request-scoped progress: ' + scenario, async (t) => {
     const { faux, run } = await fixture(t);
     const question = '创建服务是否读取显式默认值？';
     const otherQuestion = '更新流程的状态约定是什么？';
     const conclusion = '服务读取调用者指定的默认值。';
-    const answerSource = scenario === 'repeat' ? handler : service;
+    const answerSource = scenario === 'repeat' || scenario === 'same range with new observation' ? handler : service;
     let requestId = '';
     faux.setResponses([
       ...firstPlan(proposal()),
@@ -707,16 +727,16 @@ for (const scenario of ['fresh evidence', 'repeat', 'separate open question'] as
       },
       () => reply(detection({ supplementResults: [{ requestId, status: 'resolved', conclusion, evidenceIds: ['original'] }] })),
       read(), read(service),
-      reply(decision('needs_evidence', handler, { neededEvidence: [question], evidence: [evidence(service, 'direction')],
-        requestEvidence: [{ question, evidenceIds: ['direction'] }] })),
+      reply(decision('needs_evidence', handler, { neededEvidence: [question] })),
       ({ messages }) => {
         const [request] = input(messages).previousInvestigation.requests[0].evidenceRequests;
         assert.equal(request.id, requestId);
-        assert.equal(request.evidence[0].path, service.path);
-        assert.equal(request.previous[0].verification, 'unresolved');
+        assert.equal(request.evidence.length, 0);
+        assert.equal(request.previous[0].status, 'resolved');
         return read(answerSource);
       },
-      () => reply(detection({ evidence: [evidence(answerSource)], supplementResults: [
+      () => reply(detection({ evidence: [{ ...evidence(answerSource), ...(scenario === 'same range with new observation'
+        ? { observation: '原范围还说明了如何处理缺省值。' } : {}) }], supplementResults: [
         { requestId, status: 'resolved', conclusion, evidenceIds: ['original'] },
       ] })),
       ...(scenario === 'repeat' ? [] : [
@@ -730,16 +750,14 @@ for (const scenario of ['fresh evidence', 'repeat', 'separate open question'] as
     assert.equal(result.tasks[0].attempts.length, 3);
     assert.equal(result.feedback.length, 1);
     assert.equal(result.feedback[0].id, requestId);
-    assert.equal(result.feedback[0].supplementHistory?.length, 2);
-    assert.ok(result.tasks[0].attempts[0].detection.unresolved.includes(question));
+    assert.equal(result.tasks[0].attempts[0].detection.checks[0].status, 'unresolved');
     if (scenario === 'repeat') {
       assert.equal(result.tasks[0].attempts[2].validations.length, 0);
-      assert.match(result.feedback[0].reasonUnresolved ?? '', /already been reviewed/);
+      assert.match(result.feedback[0].reasonUnresolved ?? '', /already received the same answer/);
       assert.equal(result.coverage[0].status, 'needs_evidence');
     } else {
       assert.equal(result.feedback[0].status, 'resolved');
-      assert.equal(result.feedback[0].supplementHistory?.[1].verification, 'verified');
-      assert.equal(result.coverage[0].status, scenario === 'fresh evidence' ? 'evaluated' : 'needs_evidence');
+      assert.equal(result.coverage[0].status, scenario === 'separate open question' ? 'needs_evidence' : 'evaluated');
       if (scenario === 'separate open question') assert.ok(result.tasks[0].attempts[0].detection.unresolved.includes(otherQuestion));
     }
   });
@@ -784,7 +802,7 @@ test('batch budget exhaustion preserves a supported candidate and leaves remaini
   assert.equal(result.subagentCalls, 3);
   assert.equal(result.findings.length, 1);
   assert.equal(result.pending.pendingValidations.length, 1);
-  assert.equal(result.tasks[1].starts, 0);
+  assert.equal(result.tasks[1].attempts.length, 0);
   assert.equal(result.tasks[1].status, 'pending');
 });
 
@@ -805,10 +823,12 @@ test('the shared model budget can stop an active Validator without discarding a 
   assert.match(result.candidates[1].reason ?? '', /budget exhausted/);
 });
 
-test('Validator keeps a supplement open when the independent citation does not address it', async (t) => {
+test('an invalid independent citation cannot close a supplement or confirm a candidate', async (t) => {
   const { faux, run } = await fixture(t);
   const gap = '查明服务配置的取值。';
   let requestId = '';
+  const supplement = () => reply(detection({ evidence: [evidence(service)],
+    supplementResults: [{ requestId, status: 'resolved', conclusion: '服务配置采用默认值。', evidenceIds: ['original'] }] }));
   faux.setResponses([
     ...firstPlan(proposal()),
     call('run_task_batch'), read(), reply(detection({ candidates: [candidate('状态值有误。')] })),
@@ -817,10 +837,10 @@ test('Validator keeps a supplement open when the independent citation does not a
       requestId = input(messages).previousInvestigation.requests[0].evidenceRequests[0].id;
       return read(service);
     },
-    () => reply(detection({ evidence: [evidence(service)],
-      supplementResults: [{ requestId, status: 'resolved', conclusion: '服务使用代码中定义的默认值。', evidenceIds: ['original'] }] })),
+    supplement,
     read(),
-    () => reply(decision('supported', handler, { addressedRequests: [{ requestId, evidenceIds: ['own'] }] })),
+    () => reply(decision('supported', handler, { addressedRequests: [{ requestId, evidenceIds: ['unread'] }] })),
+    read(service), supplement,
     reply({ summary: '补证结论仍待独立核验。' }),
   ]);
   const result = await run();
@@ -919,4 +939,90 @@ test('a running child is cancelled at the deadline and completed repository work
   assert.equal(result.repositoryReads.length, 1);
   assert.equal(result.plans.length, 0);
   assert.equal(result.pending.discoverReady, true);
+});
+
+
+test('a natural-language Repository question attached to a task returns grounded context to that task', async (t) => {
+  const { faux, run } = await fixture(t);
+  const question = '服务端选择哪个状态？';
+  let requestId = '';
+  faux.setResponses([
+    ...firstPlan(proposal()),
+    call('run_task_batch'), read(), reply(detection()),
+    call('run_repository', { taskId: 'task-1', question }),
+    ({ messages }) => {
+      const [request] = input(messages).questions;
+      assert.equal(request.question, question);
+      ({ id: requestId } = request);
+      return read(service);
+    },
+    () => reply({ summary: '找到服务端默认状态。', records: [],
+      answers: [{ requestId, status: 'answered', summary: '服务初始化为草稿。', evidence: [service] }] }),
+    call('run_task_batch', { taskIds: ['task-1'] }),
+    ({ messages }) => {
+      const task = input(messages);
+      assert.equal(task.taskId, 'task-1');
+      assert.equal(task.repositoryContext[0].requestId, requestId);
+      assert.equal(task.repositoryContext[0].evidence[0].path, service.path);
+      return read(service);
+    },
+    reply(detection({ evidence: [evidence(service)] })),
+    reply({ summary: '已使用补读上下文。' }),
+  ]);
+  const result = await run();
+  assert.equal(result.error, null);
+  assert.equal(result.tasks[0].attempts.length, 2);
+  assert.equal(result.feedback[0].status, 'resolved');
+});
+
+test('revising a supported candidate keeps historic verdicts and independent findings', async (t) => {
+  const { faux, run } = await fixture(t);
+  const first = candidate('入口设置了错误的初始状态。');
+  const second = candidate('另一个路径缺少身份检查。');
+  const revised = { ...first, claim: '共享服务允许覆盖初始状态。', rule: '服务端负责强制初始状态。',
+    priorCandidateId: 'task-1-candidate-1' };
+  faux.setResponses([
+    ...firstPlan(proposal()),
+    call('run_task_batch'), read(), reply(detection({ candidates: [first, second] })),
+    read(), reply(decision('supported')), read(), reply(decision('supported')),
+    call('run_task_batch', { taskIds: ['task-1'], reinvestigate: true }), read(service),
+    reply(detection({ evidence: [evidence(service)], candidates: [revised] })),
+    ({ messages }) => {
+      assert.equal(input(messages).claim, revised.claim);
+      return read(service);
+    },
+    reply(decision('refuted', service)),
+    reply({ summary: '已复核新的主张。' }),
+  ]);
+  const result = await run();
+  assert.equal(result.error, null);
+  assert.deepEqual(result.findings.map(({ claim }) => claim), [second.claim]);
+  assert.deepEqual(result.tasks[0].attempts[0].validations.map(({ verdict }) => verdict), ['supported', 'supported']);
+  assert.deepEqual(result.tasks[0].attempts[1].validations.map(({ candidateId, verdict }) => [candidateId, verdict]),
+    [['task-1-candidate-1', 'refuted']]);
+});
+
+test('new analysis at the same source can reopen a previously processed lead', async (t) => {
+  const { faux, run } = await fixture(t);
+  const lead = { question: '是否还有其他初始化路径？', reason: '入口依赖默认值。', evidenceIds: ['original'] };
+  let feedbackId = '';
+  faux.setResponses([
+    ...firstPlan(proposal()),
+    call('run_task_batch'), read(), reply(detection({ leads: [lead] })),
+    call('run_discover'),
+    ({ messages }) => {
+      feedbackId = input(messages).feedback[0].id;
+      return reply({ actions: [], feedbackOutcomes: [{ feedbackId, status: 'covered',
+        reason: '这一点已纳入检查。', taskIds: ['task-1'] }] });
+    },
+    call('run_task_batch', { taskIds: ['task-1'], reinvestigate: true }), read(),
+    reply(detection({ leads: [{ ...lead, reason: '同一声明还暴露了独立的回退路径。' }] })),
+    reply({ summary: '同一位置带来新的调查依据。' }),
+  ]);
+  const result = await run();
+  assert.equal(result.error, null);
+  assert.equal(result.feedback.length, 1);
+  assert.equal(result.feedback[0].id, feedbackId);
+  assert.equal(result.feedback[0].status, 'pending');
+  assert.equal(result.feedback[0].history?.[0].status, 'processed');
 });

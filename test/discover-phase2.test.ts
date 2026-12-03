@@ -43,7 +43,7 @@ function userInput(messages: Message[]) {
   return JSON.parse(content);
 }
 
-test('attaches a prior read and asks only for the missing indexed target in the same plan', async (t) => {
+test('accepts indexed targets without model reads', async (t) => {
   const firstPath = 'src/label.ts';
   const secondPath = 'src/count.ts';
   const { repository, faux, models, model } = await setup(t, {
@@ -58,29 +58,13 @@ test('attaches a prior read and asks only for the missing indexed target in the 
     expectedEvidence: ['Read the helper definition.'], reason: 'The indexed symbol implements display behavior.',
     goal: { title: 'Display behavior', description: 'Check the ordinary display helper contract.' } });
   const plan = { actions: [proposal(first.id), proposal(second.id)] };
-  faux.setResponses([
-    call('read_lines', { path: firstPath, startLine: 1, endLine: 3 }),
-    reply(plan),
-    ({ messages }) => {
-      const rejected = messages.findLast((entry) => entry.role === 'toolResult' && entry.toolName === 'submit_result');
-      assert.ok(rejected?.role === 'toolResult' && rejected.isError);
-      assert.match(JSON.stringify(rejected.content), new RegExp(second.id));
-      assert.doesNotMatch(JSON.stringify(rejected.content), new RegExp(first.id));
-      return call('read_lines', { path: firstPath, startLine: 1, endLine: 3 });
-    },
-    ({ messages }) => {
-      const blocked = messages.findLast((entry) => entry.role === 'toolResult' && entry.toolName === 'read_lines');
-      assert.ok(blocked?.role === 'toolResult' && blocked.isError);
-      return call('get_symbol_code', { symbolId: second.id });
-    },
-    reply(plan),
-  ]);
+  faux.setResponses([reply(plan)]);
   const result = await discoverTasks({ root: repository.root, repository, ruleScanner: async () => emptyRuleScan('disabled') }, models, model);
   assert.deepEqual(result.discarded, []);
   const actions = result.actions.filter((action) => action.kind === 'create_task');
   assert.deepEqual(actions.map(({ target }) => [target?.id, target?.source.path, target?.source.startLine]),
     [[first.id, firstPath, 1], [second.id, secondPath, 1]]);
-  assert.deepEqual(result.run.toolCalls, ['read_lines', 'get_symbol_code']);
+  assert.deepEqual(result.run.toolCalls, []);
 });
 
 test('loads only project-owned general knowledge and adds domain knowledge when indexed evidence supports it', async (t) => {
@@ -93,7 +77,7 @@ test('loads only project-owned general knowledge and adds domain knowledge when 
   assert.match(await discoverKnowledge(miniapp.repository), /微信小程序源码审查知识/);
 });
 
-test('INITIAL combines queryable rule leads with grounded entries, merges exact repetitions and preserves distinct constraints', async (t) => {
+test('Discover combines indexed entries and rule leads while retaining distinct checks', async (t) => {
   const { repository, faux, models, model } = await setup(t, { 'app.json': '{"pages":["orders"]}',
     [path]: 'exports.main = (event) => db.collection("orders").doc(event.id).get();\n// order state and owner are business policies' });
   const index = await repository.index;
@@ -113,14 +97,14 @@ test('INITIAL combines queryable rule leads with grounded entries, merges exact 
     ({ messages }) => {
       const input = userInput(messages);
       const system = JSON.stringify(messages.filter((message) => message.role === 'system'));
-      assert.equal(input.phase, 'initial');
+
       assert.equal(input.auditObjective, objective);
       assert.equal(input.ruleHitSummary.totalHits, 1);
       assert.equal(input.indexSummary.totalEntries, 2);
-      assert.equal(input.newLeads, undefined);
-      assert.match(system, /INITIAL:|INITIAL/);
+
+
       assert.match(system, /微信小程序源码审查知识/);
-      assert.match(system, /avoid expanding every entry against every goal/);
+
       assert.doesNotMatch(JSON.stringify(input) + system, /DATABASE_HINT_MARKER/);
       return call('query_rule_hits', { category: 'cloud_database', filePattern: 'cloudfunctions/**' });
     },
@@ -132,30 +116,28 @@ test('INITIAL combines queryable rule leads with grounded entries, merges exact 
       { ...action, goal: stateGoal, question: 'Which order state transition is permitted?', discoverySources: ['code_exploration'] },
     ] }),
   ]);
-  const plan = await discoverTasks({ repository, auditObjective: objective, phase: 'initial', ruleScanner }, models, model);
+  const plan = await discoverTasks({ repository, auditObjective: objective, ruleScanner }, models, model);
   assert.equal(scanCalls, 1);
   assert.equal(plan.actions.length, 2);
   assert.equal(plan.goals.length, 2);
   assert.match(plan.discarded[0].reason, /Duplicate/);
-  assert.equal(plan.actions[0].discoveryPhase, 'initial');
   assert.deepEqual(plan.actions[0].discoverySources, [
     { kind: 'rule_hit', referenceId: hit.id }, { kind: 'entry_point', referenceId: entry.id }, { kind: 'security_goal' },
   ]);
   assert.notEqual(plan.actions[0].kind === 'create_task' && plan.actions[0].goalId,
     plan.actions[1].kind === 'create_task' && plan.actions[1].goalId);
-  assert.equal(plan.actions[0].evidence[0].citations[0].sha256, hit.sha256);
+  assert.equal(plan.actions[0].startingPoints[0].sha256, hit.sha256);
   assert.deepEqual(plan.referencedRuleHits, [hit]);
 
-  faux.setResponses([call('query_rule_hits', {}), reply({
-    actions: [{ ...action, discoverySources: [{ kind: 'rule_hit', referenceId: hit.id }] }],
-  })]);
+  faux.setResponses([reply({ actions: [{ ...task, targetId: hit.id }] })]);
   const unread = await discoverTasks({ repository, ruleScanner }, models, model);
-  assert.equal(unread.actions.length, 0);
-  assert.match(unread.discarded[0].reason, /not fully read/);
+  assert.equal(unread.actions.length, 1);
+  assert.deepEqual(unread.run.toolCalls, []);
+  assert.deepEqual(unread.referencedRuleHits, [hit]);
   assert.equal(scanCalls, 1);
 });
 
-test('INCREMENTAL keeps new references separate from gaps and handles unavailable scanning', async (t) => {
+test('Discover retains grounded feedback and handles unavailable scanning', async (t) => {
   const { repository, faux, models, model } = await setup(t, { [path]: 'function lookup() { return store.read(); }\n' });
   const source = { ...read, endLine: 1, sha256: (await repository.index).files.get(path)!.contentHash! };
   const ruleScanner = createSemgrepScanner(async () => undefined);
@@ -164,32 +146,23 @@ test('INCREMENTAL keeps new references separate from gaps and handles unavailabl
     { id: 'gap', kind: 'verification_gap' as const, note: 'Locate the applicable policy.' },
     { id: 'old', kind: 'discovery_lead' as const, note: 'Already considered.', evidence: [source] },
   ];
-  await assert.rejects(discoverTasks({ repository, phase: 'initial', state: { feedback }, ruleScanner }, models, model), /phase/);
   faux.setResponses([
     ({ messages }) => {
       const input = userInput(messages);
-      assert.match(JSON.stringify(messages.filter((message) => message.role === 'system')), /INCREMENTAL/);
-      assert.equal(input.phase, 'incremental');
       assert.equal(input.focus, 'Shared state policy');
-      assert.deepEqual(input.coverageSummary, {});
-      assert.equal(input.ruleScanStatus, 'unavailable');
-      assert.equal(input.ruleHitSummary, undefined);
-      assert.deepEqual(input.newLeads.map((lead: { id: string }) => lead.id), ['lead']);
-      assert.deepEqual(input.newLeads[0].evidence, [source]);
-      assert.deepEqual(input.relevantFeedback.map((item: { id: string }) => item.id), ['gap']);
-      return call('read_lines', { path: input.newLeads[0].evidence[0].path, startLine: 1, endLine: 1 });
+      assert.equal(input.ruleHitSummary.status, 'unavailable');
+      assert.deepEqual(input.feedback.map((item: { id: string }) => item.id), ['lead', 'gap', 'old']);
+      assert.deepEqual(input.feedback[0].evidence, [source]);
+      return reply({ actions: [{ ...task, target: { kind: 'source', source: { ...read, endLine: 1 } }, feedbackIds: ['lead'] }] });
     },
-    reply({ actions: [{ ...task, target: { kind: 'source', source: { ...read, endLine: 1 } }, feedbackIds: ['lead'] }] }),
   ]);
-  const result = await discoverTasks({ repository, ruleScanner, phase: 'incremental', focus: 'Shared state policy',
-    state: { feedback }, newFeedbackIds: ['lead', 'gap'] }, models, model);
+  const result = await discoverTasks({ repository, ruleScanner, focus: 'Shared state policy', state: { feedback } }, models, model);
   assert.equal(result.ruleHitSummary.status, 'unavailable');
   assert.equal(result.actions.length, 1);
   assert.deepEqual(result.actions[0].discoverySources, [{ kind: 'detection_lead', referenceId: 'lead' }]);
-  assert.equal(result.actions[0].discoveryPhase, 'incremental');
 });
 
-test('Detection resolves lead IDs through verified evidence and withholds mixed invalid references', async (t) => {
+test('Detection preserves valid candidate and lead evidence and reports invalid support and counterevidence', async (t) => {
   const { repository, faux, models, model } = await setup(t, { [path]: 'const policy = "draft";\nconst state = "active";\n' });
   const source = { ...read, endLine: 1 };
   faux.setResponses([call('read_lines', source), reply({
@@ -197,7 +170,9 @@ test('Detection resolves lead IDs through verified evidence and withholds mixed 
     evidence: [{ id: 'available', source, observation: 'The source declares a policy.' },
       { id: 'unread', source: { ...source, startLine: 2, endLine: 2 }, observation: 'Unread.' }],
     checks: [{ status: 'addressed', index: 1, note: 'The policy is visible.', evidenceIds: ['available'] }],
-    candidates: [],
+    candidates: [{ claim: 'The state could contradict the policy.', rule: 'Use the applicable policy.',
+      evidenceIds: ['available', 'unread'], counterevidenceIds: ['unread'] },
+      { claim: 'An unrelated claim.', rule: 'Use the applicable policy.', evidenceIds: [] }],
     leads: [{ question: 'Where is the policy used?', reason: 'It is declared locally.', evidenceIds: ['available', 'available'] },
       { question: 'Check a second location', reason: 'Another state may exist.', evidenceIds: ['available', 'unread'] }],
     unresolved: [],
@@ -205,11 +180,16 @@ test('Detection resolves lead IDs through verified evidence and withholds mixed 
   const result = await detectTask({ root: repository.root, repository,
     task: { taskId: 'source-task', targetId: 'known-target', goalId: 'state', question: 'What policy is documented?',
       expectedEvidence: ['Read the policy.'] } }, models, model);
-  assert.equal(result.leads.length, 1);
+  assert.equal(result.leads.length, 2);
+  assert.deepEqual(result.leads[1].invalidEvidenceIds, ['unread']);
   assert.equal(result.leads[0].sourceTaskId, 'source-task');
   assert.deepEqual(result.leads[0].evidence, [result.evidence[0].source]);
   assert.match(result.leads[0].id, /^lead-[0-9a-f]+$/);
-  assert.ok(result.unresolved.some((item) => item.includes('related lead was withheld')));
+  assert.equal(result.candidates.length, 1);
+  assert.deepEqual(result.candidates[0].evidenceIds, ['available']);
+  assert.deepEqual(result.candidates[0].invalidEvidenceIds, ['unread']);
+  assert.deepEqual(result.candidates[0].invalidCounterevidenceIds, ['unread']);
+  assert.ok(result.unresolved.some((item) => item.includes('An unrelated claim.')));
 });
 
 test('a completed zero-hit scan does not prevent source-led planning', async (t) => {

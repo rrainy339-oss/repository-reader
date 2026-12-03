@@ -57,8 +57,7 @@ export async function createSourceParser() {
       const tree = parser.parse(text);
       if (!tree) throw new Error('Tree-sitter returned no syntax tree.');
       try {
-        if (tree.rootNode.hasError) throw new Error('The source contains syntax errors.');
-        return collectDefinitions(path, tree.rootNode);
+        return { ...collectDefinitions(path, tree.rootNode), partial: tree.rootNode.hasError };
       } finally {
         tree.delete();
       }
@@ -156,6 +155,7 @@ function collectDefinitions(filePath: string, root: Node) {
 
   while (stack.length) {
     let { node, scope } = stack.pop()!;
+    if (node.isError || node.isMissing) continue;
     const type = node.type;
     let kind: SymbolRecord['kind'] | undefined;
     let name: string | undefined;
@@ -176,7 +176,7 @@ function collectDefinitions(filePath: string, root: Node) {
       if (bound?.name) location = bound.node;
     }
 
-    if (kind && name) {
+    if (kind && name && !location.hasError) {
       const id = scopedId('sym', scope, kind, name);
       const qualifiedName = scope.qualifiedName ? scope.qualifiedName + '.' + name : name;
       const symbol = { id, name, kind, filePath, qualifiedName, ...sourceLines(location),
@@ -200,7 +200,7 @@ function collectDefinitions(filePath: string, root: Node) {
         const qualifiedName = scope.qualifiedName ? scope.qualifiedName + '.' + owner : owner;
         scope = { ...scope, qualifiedName, key: scopedId('scope', scope, type, owner) };
       }
-    } else if (type === 'assignment_expression' && !scope.inFunction && !scope.parentSymbolId) {
+    } else if (type === 'assignment_expression' && !node.hasError && !scope.inFunction && !scope.parentSymbolId) {
       const exportName = staticName(node.childForFieldName('left'));
       const right = node.childForFieldName('right');
       if (exportName && cloudExports.has(exportName) && right
@@ -209,7 +209,7 @@ function collectDefinitions(filePath: string, root: Node) {
         hints.push(hint);
         exportBindings.set(node.id, hint);
       }
-    } else if (type === 'call_expression') {
+    } else if (type === 'call_expression' && !node.hasError) {
       const called = staticName(node.childForFieldName('function'));
       if (called === 'wx.cloud.callFunction' || called === 'wx.request') {
         hints.push({ kind: called === 'wx.request' ? 'network_request' : 'cloud_call', name: called, ...sourceLines(node) });
